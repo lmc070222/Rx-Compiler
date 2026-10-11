@@ -10,6 +10,11 @@
 # Python test runner
 __pycache__/
 
+# Our C++ compiler build artifacts (gen/ is kept: generated parser sources)
+/compiler/build/
+/compiler/rxc
+/compiler/lib/
+
 # Local files
 dev/
 *.local.*
