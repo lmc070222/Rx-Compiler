@@ -4,6 +4,61 @@
 
 namespace rx {
 
+namespace {
+const char* unOpName(ast::UnOp op) {
+    switch (op) {
+        case ast::UnOp::NEG: return "NEG";
+        case ast::UnOp::NOT: return "NOT";
+        case ast::UnOp::DEREF: return "DEREF";
+        case ast::UnOp::REF: return "REF";
+        case ast::UnOp::REF_MUT: return "REF_MUT";
+        case ast::UnOp::REF2: return "REF2";
+        case ast::UnOp::REF2_MUT: return "REF2_MUT";
+    }
+    return "?";
+}
+const char* binOpName(ast::BinOp op) {
+    switch (op) {
+        case ast::BinOp::OROR: return "OROR";
+        case ast::BinOp::ANDAND: return "ANDAND";
+        case ast::BinOp::EQ: return "EQ";
+        case ast::BinOp::NE: return "NE";
+        case ast::BinOp::LT: return "LT";
+        case ast::BinOp::LE: return "LE";
+        case ast::BinOp::GT: return "GT";
+        case ast::BinOp::GE: return "GE";
+        case ast::BinOp::SHR: return "SHR";
+        case ast::BinOp::SHREQ: return "SHREQ";
+        case ast::BinOp::BITOR: return "BITOR";
+        case ast::BinOp::BITXOR: return "BITXOR";
+        case ast::BinOp::BITAND: return "BITAND";
+        case ast::BinOp::SHL: return "SHL";
+        case ast::BinOp::ADD: return "ADD";
+        case ast::BinOp::SUB: return "SUB";
+        case ast::BinOp::MUL: return "MUL";
+        case ast::BinOp::DIV: return "DIV";
+        case ast::BinOp::REM: return "REM";
+    }
+    return "?";
+}
+const char* assignOpName(ast::AssignOp op) {
+    switch (op) {
+        case ast::AssignOp::ASSIGN: return "ASSIGN";
+        case ast::AssignOp::ADD: return "ADD";
+        case ast::AssignOp::SUB: return "SUB";
+        case ast::AssignOp::MUL: return "MUL";
+        case ast::AssignOp::DIV: return "DIV";
+        case ast::AssignOp::REM: return "REM";
+        case ast::AssignOp::BITAND: return "BITAND";
+        case ast::AssignOp::BITOR: return "BITOR";
+        case ast::AssignOp::BITXOR: return "BITXOR";
+        case ast::AssignOp::SHL: return "SHL";
+        case ast::AssignOp::SHR: return "SHR";
+    }
+    return "?";
+}
+} // namespace
+
 std::string AstDumper::dump(const ast::Node& node) {
     out_.clear();
     visit(node, 0);
@@ -149,7 +204,7 @@ void AstDumper::visit(const ast::Node& node, int depth) {
         }
         case ast::NodeKind::SelfParam: {
             const auto& p = static_cast<const ast::SelfParam&>(node);
-            line(depth, "self " + std::string(p.reference ? "&" : "") + (p.mut_ ? "mut " : ""));
+            line(depth, std::string("self ") + (p.reference ? "&" : "") + (p.mut_ ? "mut " : ""));
             break;
         }
         case ast::NodeKind::StructDef: {
@@ -181,14 +236,12 @@ void AstDumper::visit(const ast::Node& node, int depth) {
             }
             break;
         }
-        case ast::NodeKind::ImplConst: {
+        case ast::NodeKind::ImplConst:
             visit(*static_cast<const ast::ImplConst&>(node).constant, depth);
             break;
-        }
-        case ast::NodeKind::ImplFunction: {
+        case ast::NodeKind::ImplFunction:
             visit(*static_cast<const ast::ImplFunction&>(node).function, depth);
             break;
-        }
         case ast::NodeKind::EmptyStmt:
             line(depth, ";");
             break;
@@ -206,8 +259,8 @@ void AstDumper::visit(const ast::Node& node, int depth) {
             line(depth, "int " + static_cast<const ast::IntLit&>(node).literal);
             break;
         case ast::NodeKind::BoolLit:
-            line(depth, "bool " + std::string(static_cast<const ast::BoolLit&>(node).value ? "true"
-                                                                                          : "false"));
+            line(depth, std::string("bool ") +
+                           (static_cast<const ast::BoolLit&>(node).value ? "true" : "false"));
             break;
         case ast::NodeKind::Path:
             line(depth, "path " + pathText(static_cast<const ast::Path&>(node).path));
@@ -241,26 +294,20 @@ void AstDumper::visit(const ast::Node& node, int depth) {
             break;
         case ast::NodeKind::Unary: {
             const auto& u = static_cast<const ast::Unary&>(node);
-            const char* names[] = {"NEG", "NOT", "DEREF", "REF", "REF_MUT", "REF2", "REF2_MUT"};
-            line(depth, "unary " + std::string(names[(int)u.op]));
+            line(depth, std::string("unary ") + unOpName(u.op));
             visit(*u.operand, depth + 1);
             break;
         }
         case ast::NodeKind::Binary: {
             const auto& b = static_cast<const ast::Binary&>(node);
-            const char* names[] = {"OROR", "ANDAND", "EQ", "NE", "LT", "LE", "GT", "GE", "SHR",
-                                   "SHREQ", "BITOR", "BITXOR", "BITAND", "SHL", "ADD", "SUB",
-                                   "MUL", "DIV", "REM"};
-            line(depth, "binary " + std::string(names[(int)b.op]));
+            line(depth, std::string("binary ") + binOpName(b.op));
             visit(*b.lhs, depth + 1);
             visit(*b.rhs, depth + 1);
             break;
         }
         case ast::NodeKind::Assign: {
             const auto& a = static_cast<const ast::Assign&>(node);
-            const char* names[] = {"ASSIGN", "ADD", "SUB", "MUL", "DIV", "REM", "BITAND",
-                                   "BITOR", "BITXOR", "SHL", "SHR"};
-            line(depth, "assign " + std::string(names[(int)a.op]));
+            line(depth, std::string("assign ") + assignOpName(a.op));
             visit(*a.lhs, depth + 1);
             visit(*a.rhs, depth + 1);
             break;
@@ -319,11 +366,10 @@ void AstDumper::visit(const ast::Node& node, int depth) {
             }
             break;
         }
-        case ast::NodeKind::Loop: {
+        case ast::NodeKind::Loop:
             line(depth, "loop");
             visit(*static_cast<const ast::Loop&>(node).body, depth + 1);
             break;
-        }
         case ast::NodeKind::While: {
             const auto& w = static_cast<const ast::While&>(node);
             line(depth, "while");

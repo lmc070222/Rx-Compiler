@@ -9,6 +9,8 @@
 #include "rx/ast.hpp"
 
 namespace rx {
+
+/** Collects lexer and parser errors; any error means the program must be rejected. */
 class ErrorListener : public antlr4::BaseErrorListener {
 public:
     std::vector<std::string> errors;

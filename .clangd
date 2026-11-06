@@ -1,0 +1,8 @@
+# clangd 配置：让 IDE 使用与 Makefile 相同的 C++17 与 include 路径。
+# 若仓库路径变化，请同步修改下面的绝对路径。
+CompileFlags:
+  Add:
+    - -std=c++17
+    - -I/home/lmc123456/rx-compiler/compiler/src
+    - -I/home/lmc123456/rx-compiler/compiler/gen/rx/frontend
+    - -I/home/lmc123456/rx-compiler/compiler/vendor/antlr4-runtime/src

@@ -1,32 +1,18 @@
-use rx::core::*;
-
-struct Point {
+struct S {
     x: i32,
-    y: i32,
 }
 
-impl Point {
-    fn new(x: i32, y: i32) -> Self {
-        Self { x: x, y: y }
-    }
-
-    fn sum(&self) -> i32 {
-        self.x + self.y
+impl S {
+    fn f(&self) -> i32 {
+        self.x
     }
 }
-
-const N: usize = 4;
 
 fn main() -> i32 {
-    let p = Point::new(1, 2);
-    let mut total: i32 = 0;
-    let values: [i32; N] = [1; N];
-    while total < N as i32 {
-        total += p.sum() + values[total as usize];
-    }
-    if total > 10 {
-        total
-    } else {
-        -1
-    }
+    let a: [S; 2] = [S { x: 1 }, S { x: 2 }];
+    let y: i32 = (a[1]).f();
+    y
 }
+
+
+

@@ -50,4 +50,4 @@ ParseResult parseSource(const std::string& source) {
     return result;
 }
 
-} 
+} // namespace rx

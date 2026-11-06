@@ -1,4 +1,3 @@
-#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -6,6 +5,7 @@
 
 #include "rx/dumper.hpp"
 #include "rx/frontend.hpp"
+#include "rx/sema/checker.hpp"
 
 namespace {
 
@@ -36,7 +36,7 @@ int main(int argc, char** argv) {
         } else if (arg == "--dump-ast") {
             dump = true;
         } else if (arg == "-o") {
-            i++; 
+            i++; // output path: unused until codegen exists
         } else {
             sourcePath = arg;
         }
@@ -63,8 +63,19 @@ int main(int argc, char** argv) {
         }
     }
 
-    if (stage == "parse" || stage == "semantic") {
-        return result.ok ? 0 : 1;
+    if (!result.ok) {
+        return 1; // 语法错误：拒绝，语义检查不启动
+    }
+    if (stage == "parse") {
+        return 0;
+    }
+    if (stage == "semantic") {
+        rx::sema::SemanticChecker checker;
+        bool accepted = checker.check(*result.crate);
+        for (const auto& d : checker.diagnostics()) {
+            std::cerr << sourcePath << ":" << d.line << ":" << d.col << ": " << d.message << "\n";
+        }
+        return accepted ? 0 : 1;
     }
     if (stage == "codegen") {
         std::cerr << "rxc: code generation is not implemented yet\n";

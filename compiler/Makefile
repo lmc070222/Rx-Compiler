@@ -7,6 +7,7 @@
 CXX ?= g++
 STD := -std=c++17
 CXXFLAGS ?= -O2
+DEPFLAGS := -MMD -MP
 CPPFLAGS := -I src -I gen/rx/frontend -I vendor/antlr4-runtime/src
 
 RUNTIME_SRCS := $(shell find vendor/antlr4-runtime/src -name '*.cpp')
@@ -25,7 +26,7 @@ all: rxc
 
 $(BUILD)/%.o: %.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(STD) $(CXXFLAGS) $(CPPFLAGS) -c $< -o $@
+	$(CXX) $(STD) $(CXXFLAGS) $(DEPFLAGS) $(CPPFLAGS) -c $< -o $@
 
 rxc: $(OBJS)
 	$(CXX) $(STD) $(OBJS) -o $@
@@ -36,3 +37,5 @@ selftest: rxc
 
 clean:
 	rm -rf $(BUILD) rxc
+
+-include $(OBJS:.o=.d)
