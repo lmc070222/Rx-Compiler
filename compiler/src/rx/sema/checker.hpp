@@ -70,6 +70,9 @@ private:
   void checkBody(const ast::Function &f, const SemaType *selfType);
   const SemaType *checkBlock(const ast::Block &b, Scope &parent,
                              const SemaType *expected);
+  // 取块尾表达式（显式 tail 或最后一个无分号 ExprStmt）的类型；
+  // 没有块尾返回 nullptr。循环体用它检查“不可达的非 unit 尾表达式”。
+  const SemaType *blockTailType(const ast::Block &b) const;
   const SemaType *checkStmt(const ast::StmtNode &s, Scope &scope);
   const SemaType *checkCondition(const ast::ExprNode &e, Scope &scope,
                                  const SemaType *expected);

@@ -593,6 +593,24 @@ const SemaType *SemanticChecker::checkBlock(const ast::Block &b, Scope &parent,
   return diverged ? types_.never() : types_.unit();
 }
 
+const SemaType *SemanticChecker::blockTailType(const ast::Block &b) const {
+  const ast::ExprNode *tail = b.tail.get();
+  if (tail == nullptr && !b.stmts.empty()) {
+    const ast::StmtNode &last = *b.stmts.back();
+    if (last.kind == ast::NodeKind::ExprStmt) {
+      const auto &es = static_cast<const ast::ExprStmt &>(last);
+      if (!es.hasSemicolon) {
+        tail = es.expr.get();
+      }
+    }
+  }
+  if (tail == nullptr) {
+    return nullptr;
+  }
+  auto it = exprTypes_.find(tail);
+  return it == exprTypes_.end() ? nullptr : it->second;
+}
+
 const SemaType *SemanticChecker::checkStmt(const ast::StmtNode &s,
                                            Scope &scope) {
   switch (s.kind) {
@@ -1638,6 +1656,15 @@ const SemaType *SemanticChecker::checkLoop(const ast::Loop &e, Scope &scope,
       bodyType->kind != TypeKind::Unit && bodyType->kind != TypeKind::Never) {
     error(e, "loop body must be unit");
   }
+  // 发散块可能被推断为 Never，但循环体的语法尾表达式仍必须满足 unit：
+  // loop { return; 42 } 中的 42 虽然不可达，也不能把非 unit 尾值带进 body。
+  if (bodyType != nullptr && bodyType->kind == TypeKind::Never) {
+    const SemaType *tail = blockTailType(*e.body);
+    if (tail != nullptr && !isUnknown(tail) &&
+        tail->kind != TypeKind::Unit && tail->kind != TypeKind::Never) {
+      error(*e.body, "loop body has an unreachable non-unit tail expression");
+    }
+  }
   if (expected != nullptr && !isUnknown(expected)) {
     return expected;
   }
@@ -1664,6 +1691,14 @@ const SemaType *SemanticChecker::checkWhile(const ast::While &e, Scope &scope) {
   if (bodyType != nullptr && !isUnknown(bodyType) &&
       bodyType->kind != TypeKind::Unit && bodyType->kind != TypeKind::Never) {
     error(e, "while body must be unit");
+  }
+  // 与 loop 相同：不可达的非 unit 尾表达式也必须拒绝。
+  if (bodyType != nullptr && bodyType->kind == TypeKind::Never) {
+    const SemaType *tail = blockTailType(*e.body);
+    if (tail != nullptr && !isUnknown(tail) &&
+        tail->kind != TypeKind::Unit && tail->kind != TypeKind::Never) {
+      error(*e.body, "while body has an unreachable non-unit tail expression");
+    }
   }
   return types_.unit();
 }
