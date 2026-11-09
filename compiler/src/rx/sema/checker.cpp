@@ -579,10 +579,16 @@ const SemaType *SemanticChecker::checkBlock(const ast::Block &b, Scope &parent,
     }
   }
   if (hasTail) {
-    return checkExpr(*b.tail, scope, expected);
+    // 即使块内已经有发散语句，也要继续检查 tail，保证不可达代码里的
+    // 名称/类型错误仍然被报告；但 tail 不可达，块的类型应保持 Never。
+    const SemaType *tailType = checkExpr(*b.tail, scope, expected);
+    return diverged ? types_.never() : tailType;
   }
   if (lastValue != nullptr) {
-    return lastValue;
+    // 前面的语句已经发散时，最后的“块尾表达式”不可达；
+    // 这时不能把它的类型（例如 i32）当成块类型，否则会让外层
+    // divergent block 被错误地当成 unit/具体类型。
+    return diverged ? types_.never() : lastValue;
   }
   return diverged ? types_.never() : types_.unit();
 }

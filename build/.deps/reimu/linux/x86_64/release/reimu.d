@@ -1,0 +1,46 @@
+{
+    files = {
+        "../../build/.objs/reimu/linux/x86_64/release/src/assembly/assembly.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/assembly/command.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/assembly/debug.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/assembly/functional.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/assembly/static.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/assembly/storage.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/debugger/command.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/debugger/core.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/debugger/terminal.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/frontend/immediate.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/frontend/lexer.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/frontend/parser.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/frontend/token.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/interpreter/backend.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/interpreter/device.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/interpreter/exception.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/interpreter/executable.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/interpreter/frontend.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/interpreter/memory.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/interpreter/midend.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/interpreter/register.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/libc/inout.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/libc/memory.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/libc/string.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/linker/encoder.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/linker/estimater.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/linker/linker.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/linker/relaxation.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/main.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/riscv/register.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/utility/argument.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/utility/config.cpp.o",
+        "../../build/.objs/reimu/linux/x86_64/release/src/utility/error.cpp.o"
+    },
+    values = {
+        "/usr/bin/g++",
+        {
+            "-m64",
+            "-L/home/lmc123456/.xmake/packages/f/fmt/12.2.0/63ee3836c55c4efba77d98c480b4ecd3/lib",
+            "-s",
+            "-lfmt"
+        }
+    }
+}
