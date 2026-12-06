@@ -81,7 +81,9 @@ private:
   std::string lookupLocal(const std::string &name) const;
   Value genExpr(const ast::ExprNode &e);
   Place genPlace(const ast::ExprNode &e);
+  Place genVecIndexPlace(const ast::Index &e);
   Place genPlaceOrTemp(const ast::ExprNode &e);
+  Value derefShared(Value v);
   Value loadFrom(const Place &p);
   void storeTo(const Place &p, const Value &v);
   void copyMemory(const std::string &dst, const std::string &src,

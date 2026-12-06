@@ -2,12 +2,14 @@
 
 #include "llvm_type.hpp"
 #include "rx/ast.hpp"
+#include "rx/ir/layout.hpp"
 #include "rx/ir/runtime.hpp"
 #include "rx/sema/model.hpp"
 #include "rx/sema/symbols.hpp"
 #include "rx/sema/types.hpp"
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <string>
 #include <vector>
@@ -222,7 +224,8 @@ std::string IRGenerator::generate() {
   module_ << "; ModuleID = 'rx-module'\n";
   module_ << "source_filename = \"rx-module\"\n";
   module_ << "target triple = \"riscv32-unknown-elf\"\n\n";
-  module_ << "%rx.Vec = type { ptr, i32, i32 }\n\n";
+  // emitTypeDefs 同时生成 %rx.Vec 与 %rx.struct.*，不要重复输出 Vec。
+  emitTypeDefs();
   module_ << typeDefs_;
   module_ << runtimePrelude() << "\n";
   for (const auto *f : order_) {
@@ -307,13 +310,26 @@ void IRGenerator::storeTo(const Place &p, const Value &v) {
   emitLine("store " + llvmValueType(p.type) + " " + v.text + ", ptr " + p.addr);
 }
 
+IRGenerator::Value IRGenerator::derefShared(Value v) {
+  // 共享引用可以多层嵌套：&&T 先取 *p 得到 &T，再取 **p 得到 T。
+  while (v.type != nullptr && v.type->kind == sema::TypeKind::Ref) {
+    Place p{v.type->elem, v.text};
+    v = loadFrom(p);
+  }
+  return v;
+}
+
 void IRGenerator::copyMemory(const std::string &dst, const std::string &src,
                              const sema::SemaType *t) {
-  // 对标量/指针做 load+store；对聚合也先用 LLVM 聚合 load/store。
-  // M3.2 可以换成 memcpy，以改善大结构体的代码质量。
-  const std::string v = newTemp();
-  emitLine(v + " = load " + llvmMemType(t) + ", ptr " + src);
-  emitLine("store " + llvmMemType(t) + " " + v + ", ptr " + dst);
+  if (!isAggregateType(t)) {
+    const std::string v = newTemp();
+    emitLine(v + " = load " + llvmMemType(t) + ", ptr " + src);
+    emitLine("store " + llvmMemType(t) + " " + v + ", ptr " + dst);
+    return;
+  }
+  const int64_t bytes = layoutOf(t, model_).size;
+  emitLine("call void @llvm.memcpy.p0.p0.i32(ptr " + dst + ", ptr " + src +
+           ", i32 " + std::to_string(bytes) + ", i1 false)");
 }
 
 IRGenerator::Value IRGenerator::genIntLit(const ast::IntLit &e) {
@@ -362,11 +378,27 @@ IRGenerator::Value IRGenerator::genPath(const ast::Path &e) {
       return loadFrom({model_.typeOf(e), slot});
     }
   }
+  // 关联常量路径，例如 Config::N / Config::NEG。
+  if (e.path.segments.size() == 2) {
+    const std::string key = e.path.segments[0].ident + "::" +
+                            e.path.segments[1].ident;
+    if (const auto *c = model_.constValue(key)) {
+      if (c->isBool) {
+        return {c->type, c->boolValue ? "true" : "false", false};
+      }
+      return {c->type, std::to_string(c->intValue), false};
+    }
+  }
+
   const auto *r = model_.resolutionOf(e);
   if (r != nullptr && r->kind == sema::ResolutionKind::Const &&
       r->symbol != nullptr) {
-    const std::string key =
-        r->symbol->decl != nullptr ? r->symbol->decl->name : "";
+    std::string key;
+    if (r->symbol->decl != nullptr) {
+      key = r->symbol->decl->name;
+    } else if (e.path.segments.size() == 1) {
+      key = e.path.segments[0].ident;
+    }
     if (const auto *c = model_.constValue(key)) {
       if (c->isBool) {
         return {c->type, c->boolValue ? "true" : "false", false};
@@ -396,6 +428,9 @@ IRGenerator::Value IRGenerator::genUnary(const ast::Unary &e) {
     }
     Place p{v.type->elem, v.text};
     return loadFrom(p);
+  }
+  if (e.op == ast::UnOp::NEG || e.op == ast::UnOp::NOT) {
+    v = derefShared(v);
   }
   if (e.op == ast::UnOp::NEG) {
     const std::string r = newTemp();
@@ -442,28 +477,16 @@ IRGenerator::Value IRGenerator::genBinary(const ast::Binary &e) {
   }
   Value l = genExpr(*e.lhs);
   Value r = genExpr(*e.rhs);
-  if (e.op == ast::BinOp::EQ || e.op == ast::BinOp::NE) {
-    const auto *lt = model_.typeOf(*e.lhs);
-    const auto *rt = model_.typeOf(*e.rhs);
-    if (lt->kind == sema::TypeKind::Ref && rt->kind == sema::TypeKind::Ref) {
-      Value lv = loadFrom({lt->elem, l.text});
-      Value rv = loadFrom({rt->elem, r.text});
-      Value eq = genEqValue(lv, rv, lt->elem);
-      if (e.op == ast::BinOp::NE) {
-        const std::string out = newTemp();
-        emitLine(out + " = xor i1 " + eq.text + ", true");
-        return {model_.typeOf(e), out, false};
-      }
-      return eq;
-    }
+
+  const bool comparisonOp =
+      e.op == ast::BinOp::EQ || e.op == ast::BinOp::NE ||
+      e.op == ast::BinOp::LT || e.op == ast::BinOp::LE ||
+      e.op == ast::BinOp::GT || e.op == ast::BinOp::GE;
+  if (comparisonOp) {
+    // 引用比较/排序比较目标值；&&T 递归剥离到 T。
+    l = derefShared(l);
+    r = derefShared(r);
   }
-  auto derefShared = [&](Value v) -> Value {
-    if (v.type != nullptr && v.type->kind == sema::TypeKind::Ref) {
-      Place p{v.type->elem, v.text};
-      return loadFrom(p);
-    }
-    return v;
-  };
 
   const bool arith = e.op == ast::BinOp::ADD || e.op == ast::BinOp::SUB ||
                      e.op == ast::BinOp::MUL || e.op == ast::BinOp::DIV ||
@@ -504,6 +527,17 @@ IRGenerator::Value IRGenerator::genBinary(const ast::Binary &e) {
          l.type->kind == sema::TypeKind::Usize)) {
       pred[0] = 'u';
     }
+    if ((e.op == ast::BinOp::EQ || e.op == ast::BinOp::NE) &&
+        (isAggregateType(l.type) || l.type->kind == sema::TypeKind::Ref)) {
+      Value eq = genEqValue(l, r, l.type);
+      if (e.op == ast::BinOp::NE) {
+        const std::string out = newTemp();
+        emitLine(out + " = xor i1 " + eq.text + ", true");
+        return {model_.typeOf(e), out, false};
+      }
+      return eq;
+    }
+
     const bool boolCompare =
         l.type != nullptr && l.type->kind == sema::TypeKind::Bool;
     if (boolCompare && e.op != ast::BinOp::EQ && e.op != ast::BinOp::NE) {
@@ -907,6 +941,25 @@ IRGenerator::Value IRGenerator::genCall(const ast::Call &e) {
     }
     return {model_.typeOf(e), "", false};
   }
+  if (r->kind == sema::ResolutionKind::BoxNew) {
+    const auto *boxType = model_.typeOf(e);
+    if (boxType == nullptr || boxType->kind != sema::TypeKind::Box ||
+        e.args.empty()) {
+      return {boxType, "", false};
+    }
+    const auto *elem = boxType->elem;
+    Value value = genExpr(*e.args[0]);
+    const int64_t size = layoutOf(elem, model_).size;
+    const std::string mem = newTemp();
+    emitLine(mem + " = call ptr @malloc(i32 " + std::to_string(size) + ")");
+    storeTo({elem, mem}, value);
+    return {boxType, mem, false};
+  }
+  if (r->kind == sema::ResolutionKind::DerivedClone) {
+    const auto *target = model_.typeOf(e);
+    Value arg = genExpr(*e.args[0]);
+    return genCloneValue({target, arg.text, true}, target);
+  }
   if (r->function == nullptr) {
     return {model_.typeOf(e), "", false};
   }
@@ -1034,6 +1087,11 @@ IRGenerator::Place IRGenerator::genFieldPlace(const ast::FieldExpr &e) {
            std::to_string(r->fieldIndex));
   return {model_.typeOf(e), addr};
 }
+IRGenerator::Place IRGenerator::genVecIndexPlace(const ast::Index &e) {
+  // M3.2 暂不实现 Vec 索引；M3.3 补充。
+  return {model_.typeOf(e), "%invalid.place"};
+}
+
 IRGenerator::Place IRGenerator::genIndexPlace(const ast::Index &e) {
   const sema::SemaType *recvType = model_.typeOf(*e.receiver);
   Value base = genExpr(*e.receiver);
@@ -1064,7 +1122,7 @@ IRGenerator::Value IRGenerator::genStructExpr(const ast::StructExpr &e) {
     return {t, "", false};
   }
   const std::string slot = newSlot(t, "struct");
-  emitLine("store" + llvmMemType(t) + " zeroinitializer, ptr " + slot);
+  emitLine("store " + llvmMemType(t) + " zeroinitializer, ptr " + slot);
   for (const auto &init : e.fields) {
     int index = -1;
     for (int i = 0; i < static_cast<int>(sym->fields.size()); i++) {
@@ -1238,7 +1296,7 @@ IRGenerator::Value IRGenerator::genEqValue(const Value &a, const Value &b,
   if (t->isInteger()) {
     const std::string out = newTemp();
     emitLine(out + " = icmp eq i32 " + a.text + ", " + b.text);
-    return {t, out, false};
+    return {model_.boolType(), out, false};
   }
   if (t->kind == sema::TypeKind::Ref) {
     Value av = loadFrom({t->elem, a.text});
@@ -1246,43 +1304,44 @@ IRGenerator::Value IRGenerator::genEqValue(const Value &a, const Value &b,
     return genEqValue(av, bv, t->elem);
   }
   if (t->kind == sema::TypeKind::Struct) {
-        const sema::Symbol* sym = model_.structSymbol(t->structName);
-        std::string acc = "true"; // 空结构体视为相等
-        for (int i = 0; i < static_cast<int>(sym->fields.size()); i++) {
-            const auto* ft = sym->fields[i].type;
-            const std::string aAddr = newTemp();
-            emitLine(aAddr + " = getelementptr inbounds " + llvmMemType(t) +
-                     ", ptr " + a.text + ", i32 0, i32 " + std::to_string(i));
-            const std::string bAddr = newTemp();
-            emitLine(bAddr + " = getelementptr inbounds " + llvmMemType(t) +
-                     ", ptr " + b.text + ", i32 0, i32 " + std::to_string(i));
-            Value av = loadFrom({ft, aAddr});
-            Value bv = loadFrom({ft, bAddr});
-            Value eq = genEqValue(av, bv, ft);
-            const std::string next = newTemp();
-            emitLine(next + " = and i1 " + acc + ", " + eq.text);
-            acc = next;
-        }
-        return {model_.boolType(), acc, false};
+    const sema::Symbol *sym = model_.structSymbol(t->structName);
+    std::string acc = "true"; // 空结构体视为相等
+    for (int i = 0; i < static_cast<int>(sym->fields.size()); i++) {
+      const auto *ft = sym->fields[i].type;
+      const std::string aAddr = newTemp();
+      emitLine(aAddr + " = getelementptr inbounds " + llvmMemType(t) +
+               ", ptr " + a.text + ", i32 0, i32 " + std::to_string(i));
+      const std::string bAddr = newTemp();
+      emitLine(bAddr + " = getelementptr inbounds " + llvmMemType(t) +
+               ", ptr " + b.text + ", i32 0, i32 " + std::to_string(i));
+      Value av = loadFrom({ft, aAddr});
+      Value bv = loadFrom({ft, bAddr});
+      Value eq = genEqValue(av, bv, ft);
+      const std::string next = newTemp();
+      emitLine(next + " = and i1 " + acc + ", " + eq.text);
+      acc = next;
     }
-    if (t->kind == sema::TypeKind::Array) {
-        std::string acc = "true";
-        for (int64_t i = 0; i < t->arrayLen; i++) {
-            const std::string aAddr = newTemp();
-            emitLine(aAddr + " = getelementptr inbounds " + llvmMemType(t) +
-                     ", ptr " + a.text + ", i32 0, i32 " + std::to_string(i));
-            const std::string bAddr = newTemp();
-            emitLine(bAddr + " = getelementptr inbounds " + llvmMemType(t) +
-                     ", ptr " + b.text + ", i32 0, i32 " + std::to_string(i));
-            Value av = loadFrom({t->elem, aAddr});
-            Value bv = loadFrom({t->elem, bAddr});
-            Value eq = genEqValue(av, bv, t->elem);
-            const std::string next = newTemp();
-            emitLine(next + " = and i1 " + acc + ", " + eq.text);
-            acc = next;
-        }
-        return {model_.boolType(), acc, false};
+    return {model_.boolType(), acc, false};
+  }
+  if (t->kind == sema::TypeKind::Array) {
+    std::string acc = "true";
+    for (int64_t i = 0; i < t->arrayLen; i++) {
+      const std::string aAddr = newTemp();
+      emitLine(aAddr + " = getelementptr inbounds " + llvmMemType(t) +
+               ", ptr " + a.text + ", i32 0, i32 " + std::to_string(i));
+      const std::string bAddr = newTemp();
+      emitLine(bAddr + " = getelementptr inbounds " + llvmMemType(t) +
+               ", ptr " + b.text + ", i32 0, i32 " + std::to_string(i));
+      Value av = loadFrom({t->elem, aAddr});
+      Value bv = loadFrom({t->elem, bAddr});
+      Value eq = genEqValue(av, bv, t->elem);
+      const std::string next = newTemp();
+      emitLine(next + " = and i1 " + acc + ", " + eq.text);
+      acc = next;
     }
-    return {model_.boolType(), "false", false};
+    return {model_.boolType(), acc, false};
+  }
+  return {model_.boolType(), "false", false};
 }
+
 } // namespace rx::ir

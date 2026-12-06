@@ -1696,8 +1696,13 @@ const SemaType *SemanticChecker::checkField(const ast::FieldExpr &e,
   if (sym == nullptr) {
     return types_.unknown();
   }
-  for (const auto &field : sym->fields) {
+  for (size_t i = 0; i < sym->fields.size(); i++) {
+    const auto &field = sym->fields[i];
     if (field.name == e.name) {
+      Resolution r;
+      r.kind = ResolutionKind::Field;
+      r.fieldIndex = static_cast<int>(i);
+      annotate(e, std::move(r));
       return field.type;
     }
   }
