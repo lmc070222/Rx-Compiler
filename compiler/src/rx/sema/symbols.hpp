@@ -1,9 +1,11 @@
 #pragma once
+#include "rx/ast.hpp"
 #include "rx/sema/types.hpp"
 #include <string>
 #include <unordered_map>
 #include <vector>
 #include <utility>
+namespace rx::ast {struct Function;}
 namespace rx::sema {
 enum class SymbolKind {
   Local,
@@ -29,6 +31,7 @@ struct Symbol {
   bool hasSelf = false;
   bool selfRef = false;
   bool selfMut = false;
+  const ast::Function *decl = nullptr;//指向对应的AST函数
 };
 struct Scope {
 public:

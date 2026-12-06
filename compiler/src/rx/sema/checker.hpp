@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "rx/ast.hpp"
+#include "rx/sema/model.hpp"
 #include "rx/sema/symbols.hpp"
 #include "rx/sema/types.hpp"
 #include "types.hpp"
@@ -20,8 +21,14 @@ class SemanticChecker {
 public:
   bool check(const ast::Crate &crate);
   const std::vector<Diagnostic> &diagnostics() const { return diags_; }
+  const SemanticModel &model() const { return model_; }
 
 private:
+  SemanticModel model_;
+  std::unordered_map<const ast::Node *, Resolution> resolutions_;
+  void annotate(const ast::Node &node, Resolution r) {
+    resolutions_[&node] = std::move(r);
+  }
   struct LoopCtx {
     bool isWhile;
     const SemaType *expected;

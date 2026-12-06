@@ -1,5 +1,6 @@
 #include "checker.hpp"
 #include "rx/ast.hpp"
+#include "rx/sema/model.hpp"
 #include "symbols.hpp"
 #include "types.hpp"
 #include <algorithm>
@@ -87,12 +88,16 @@ bool isProtectedValueName(const std::string &n) {
 }
 } // namespace
 bool sema::SemanticChecker::check(const ast::Crate &crate) {
+  exprTypes_.clear();
+  resolutions_.clear();
+  model_ = SemanticModel{};
   diags_.clear();
   global_ = std::make_unique<Scope>(nullptr);
   associated_.clear();
   implTargets_.clear();
   consts_.clear();
   exprTypes_.clear();
+  resolutions_.clear();
   currentConstOwner_.clear();
   currentHasSelf_ = false;
   selfType_ = nullptr;
@@ -123,6 +128,30 @@ bool sema::SemanticChecker::check(const ast::Crate &crate) {
   }
   if (std::getenv("RX_DUMP_SYMBOLS") != nullptr) {
     debugDump();
+  }
+  model_.exprTypes = exprTypes_;
+  model_.boolTypePtr = types_.boolType();
+  model_.usizeTypePtr = types_.usize();
+  model_.unitTypePtr = types_.unit();
+  model_.i32TypePtr = types_.i32();
+  model_.resolutions = resolutions_;
+  model_.structs.clear();
+  for (const auto &[name, sym] : global_->types()) {
+    if (sym.kind == SymbolKind::Struct) {
+      model_.structs.emplace(name, sym);
+    }
+  }
+  model_.consts.clear();
+  for (const auto &[key, info] : consts_) {
+    if (info.state != 2) {
+      continue;
+    }
+    ConstValue value;
+    value.type = info.type;
+    value.intValue = info.intValue;
+    value.boolValue = info.boolValue;
+    value.isBool = info.isBool;
+    model_.consts.emplace(key, value);
   }
   return diags_.empty();
 }
@@ -334,7 +363,21 @@ void SemanticChecker::collectFunction(const ast::Function &f,
   const SemaType *ret =
       f.returnType ? resolveType(*f.returnType) : types_.unit();
   sym.type = ret ? ret : types_.unit();
-
+  sym.decl = &f;
+  FunctionInfo info;
+  info.owner = (selfType != nullptr && selfType->kind == TypeKind::Struct)
+                   ? selfType->structName
+                   : "";
+  info.hasSelf = sym.hasSelf;
+  info.selfRef = sym.selfRef;
+  info.selfMut = sym.selfMut;
+  info.returnType = sym.type;
+  info.paramTypes = sym.paramTypes;
+  if (sym.hasSelf && selfType != nullptr) {
+    info.selfType =
+        sym.selfRef ? types_.refTo(selfType, sym.selfMut) : selfType;
+  }
+  model_.functions[&f] = std::move(info);
   if (selfType != nullptr) {
     const std::string key = selfType->structName + "::" + f.name;
     if (associated_.find(key) != associated_.end()) {
@@ -718,6 +761,22 @@ const SemaType *SemanticChecker::checkExprImpl(const ast::ExprNode &e,
     if (sym == nullptr) {
       return types_.unknown();
     }
+    Resolution r;
+    r.kind = (sym->kind == SymbolKind::Const) ? ResolutionKind::Const
+                                              : ResolutionKind::Value;
+    // 局部/参数 Symbol 位于临时 Scope 中，check() 返回后会销毁；
+    // 只记录源名字，避免 Resolution 中留下悬空指针。
+    if (sym->kind == SymbolKind::Local || sym->kind == SymbolKind::Param) {
+      r.name = p.segments[0].ident;
+    } else {
+      r.symbol = sym;
+    }
+    if (sym->decl != nullptr) {
+      r.function = sym->decl;
+      r.kind = ResolutionKind::Function;
+    }
+    annotate(e, std::move(r));
+    // 函数/内建函数只能作为调用目标，不能作为普通值。
     if (sym->kind == SymbolKind::Function ||
         sym->kind == SymbolKind::BuiltinFn) {
       return types_.unknown();
@@ -912,8 +971,7 @@ const SemaType *SemanticChecker::checkUnary(const ast::Unary &e, Scope &scope,
       return t;
     }
     const bool mut = e.op == ast::UnOp::REF_MUT || e.op == ast::UnOp::REF2_MUT;
-    if (mut && isPlaceExpr(*e.operand) &&
-        !placeWritable(*e.operand, scope)) {
+    if (mut && isPlaceExpr(*e.operand) && !placeWritable(*e.operand, scope)) {
       error(e, "cannot mutably borrow an immutable place");
     }
     const SemaType *r = types_.refTo(t, mut);
@@ -1107,6 +1165,19 @@ const SemaType *SemanticChecker::checkCast(const ast::Cast &e, Scope &scope) {
   return target;
 }
 const SemaType *SemanticChecker::checkCall(const ast::Call &e, Scope &scope) {
+  // M3.1 3.4：记录成功的调用解析，供 IRGen 直接查询，避免重新按名字猜。
+  auto markCall = [&](ResolutionKind kind, const Symbol *sym = nullptr,
+                      std::string name = {}) {
+    Resolution r;
+    r.kind = kind;
+    r.symbol = sym;
+    if (sym != nullptr) {
+      r.function = sym->decl;
+    }
+    r.name = std::move(name);
+    annotate(e, std::move(r));
+  };
+
   if (e.callee->kind == ast::NodeKind::Path) {
     const auto &path = static_cast<const ast::Path &>(*e.callee).path;
     if (path.segments.size() > 1) {
@@ -1114,7 +1185,6 @@ const SemaType *SemanticChecker::checkCall(const ast::Call &e, Scope &scope) {
       const std::string &second = path.segments[1].ident;
       const bool box = first == "Box";
       const bool vec = first == "Vec";
-
       if (box || vec) {
         if (path.segments[0].args.size() != 1 ||
             path.segments[0].args[0]->kind != ast::NodeKind::TypeArg) {
@@ -1142,6 +1212,7 @@ const SemaType *SemanticChecker::checkCall(const ast::Call &e, Scope &scope) {
             } else {
               expectType(checkExpr(*e.args[0], scope, elem), elem, *e.args[0]);
             }
+            markCall(ResolutionKind::BoxNew, nullptr, second);
             return container;
           }
           if (!e.args.empty()) {
@@ -1150,6 +1221,7 @@ const SemaType *SemanticChecker::checkCall(const ast::Call &e, Scope &scope) {
               checkExpr(*a, scope, nullptr);
             }
           }
+          markCall(ResolutionKind::VecNew, nullptr, second);
           return container;
         }
         const SemaType *selfShared = types_.refTo(container, false);
@@ -1167,6 +1239,8 @@ const SemaType *SemanticChecker::checkCall(const ast::Call &e, Scope &scope) {
             expectType(checkExpr(*e.args[0], scope, selfShared), selfShared,
                        *e.args[0]);
           }
+          markCall(box ? ResolutionKind::BoxClone : ResolutionKind::VecMethod,
+                   nullptr, second);
           return container;
         }
         if (!box && second == "push") {
@@ -1180,6 +1254,7 @@ const SemaType *SemanticChecker::checkCall(const ast::Call &e, Scope &scope) {
                        *e.args[0]);
             expectType(checkExpr(*e.args[1], scope, elem), elem, *e.args[1]);
           }
+          markCall(ResolutionKind::VecMethod, nullptr, second);
           return types_.unit();
         }
         if (!box && second == "remove") {
@@ -1194,6 +1269,7 @@ const SemaType *SemanticChecker::checkCall(const ast::Call &e, Scope &scope) {
             expectType(checkExpr(*e.args[1], scope, types_.usize()),
                        types_.usize(), *e.args[1]);
           }
+          markCall(ResolutionKind::VecMethod, nullptr, second);
           return elem;
         }
         if (!box && second == "len") {
@@ -1206,6 +1282,7 @@ const SemaType *SemanticChecker::checkCall(const ast::Call &e, Scope &scope) {
             expectType(checkExpr(*e.args[0], scope, selfShared), selfShared,
                        *e.args[0]);
           }
+          markCall(ResolutionKind::VecMethod, nullptr, second);
           return types_.usize();
         }
         for (const auto &a : e.args) {
@@ -1259,9 +1336,8 @@ const SemaType *SemanticChecker::checkCall(const ast::Call &e, Scope &scope) {
         }
         std::vector<const SemaType *> expected;
         if (sym.hasSelf) {
-          expected.push_back(sym.selfRef
-                                 ? types_.refTo(structType, sym.selfMut)
-                                 : structType);
+          expected.push_back(sym.selfRef ? types_.refTo(structType, sym.selfMut)
+                                         : structType);
         }
         for (const auto *t : sym.paramTypes) {
           expected.push_back(t);
@@ -1280,6 +1356,7 @@ const SemaType *SemanticChecker::checkCall(const ast::Call &e, Scope &scope) {
             checkMutableRefUse(*e.args[i], t, expected[i], *e.args[i], scope);
           }
         }
+        markCall(ResolutionKind::AssocFunction, &sym, second);
         return sym.type != nullptr ? sym.type : types_.unit();
       }
       if (second == "clone" && isClone(structType)) {
@@ -1293,6 +1370,7 @@ const SemaType *SemanticChecker::checkCall(const ast::Call &e, Scope &scope) {
           expectType(checkExpr(*e.args[0], scope, selfShared), selfShared,
                      *e.args[0]);
         }
+        markCall(ResolutionKind::DerivedClone, nullptr, "clone");
         return structType;
       }
       error(e, "no matching associated function `" + key + "`");
@@ -1330,6 +1408,11 @@ const SemaType *SemanticChecker::checkCall(const ast::Call &e, Scope &scope) {
                            scope);
       }
     }
+    if (sym->kind == SymbolKind::BuiltinFn) {
+      markCall(ResolutionKind::BuiltinIo, sym, path.segments[0].ident);
+    } else {
+      markCall(ResolutionKind::Function, sym);
+    }
     return sym->type != nullptr ? sym->type : types_.unit();
   }
   checkExpr(*e.callee, scope, nullptr);
@@ -1365,6 +1448,19 @@ const SemaType *SemanticChecker::checkMethodCall(const ast::MethodCall &e,
     }
   };
 
+  // M3.1 3.4：点调用成功后记录方法/内建解析，供 IRGen 分派。
+  auto markMethod = [&](ResolutionKind kind, const Symbol *sym = nullptr,
+                        std::string name = {}) {
+    Resolution r;
+    r.kind = kind;
+    r.symbol = sym;
+    if (sym != nullptr) {
+      r.function = sym->decl;
+    }
+    r.name = std::move(name);
+    annotate(e, std::move(r));
+  };
+
   if (recv == nullptr || isUnknown(recv)) {
     for (const auto &a : e.args) {
       checkExpr(*a, scope, nullptr);
@@ -1376,10 +1472,12 @@ const SemaType *SemanticChecker::checkMethodCall(const ast::MethodCall &e,
     const SemaType *elem = vecType->elem;
     if (name == "len") {
       checkArgs({});
+      markMethod(ResolutionKind::VecMethod, nullptr, name);
       return types_.usize();
     }
     if (name == "is_empty") {
       checkArgs({});
+      markMethod(ResolutionKind::VecMethod, nullptr, name);
       return types_.boolType();
     }
     if (name == "push") {
@@ -1387,6 +1485,7 @@ const SemaType *SemanticChecker::checkMethodCall(const ast::MethodCall &e,
         error(e, "push requires mutable access");
       }
       checkArgs({elem});
+      markMethod(ResolutionKind::VecMethod, nullptr, name);
       return types_.unit();
     }
     if (name == "remove") {
@@ -1394,6 +1493,7 @@ const SemaType *SemanticChecker::checkMethodCall(const ast::MethodCall &e,
         error(e, "remove requires mutable access");
       }
       checkArgs({types_.usize()});
+      markMethod(ResolutionKind::VecMethod, nullptr, name);
       return elem;
     }
     if (name == "clone") {
@@ -1401,6 +1501,7 @@ const SemaType *SemanticChecker::checkMethodCall(const ast::MethodCall &e,
         error(e, "clone requires element type to be Clone");
       }
       checkArgs({});
+      markMethod(ResolutionKind::VecMethod, nullptr, name);
       return vecType;
     }
     return nullptr;
@@ -1419,6 +1520,7 @@ const SemaType *SemanticChecker::checkMethodCall(const ast::MethodCall &e,
       error(e, "clone requires element type to be Clone");
     }
     checkArgs({});
+    markMethod(ResolutionKind::BoxClone, nullptr, name);
     return refBase;
   }
 
@@ -1446,6 +1548,7 @@ const SemaType *SemanticChecker::checkMethodCall(const ast::MethodCall &e,
                              *e.args[i], scope);
         }
       }
+      markMethod(ResolutionKind::Method, &sym, name);
       return sym.type != nullptr ? sym.type : types_.unit();
     }
   }
@@ -1459,14 +1562,17 @@ const SemaType *SemanticChecker::checkMethodCall(const ast::MethodCall &e,
 
   if (base != nullptr && base->kind == TypeKind::Array && name == "len") {
     checkArgs({});
+    markMethod(ResolutionKind::ArrayLen, nullptr, name);
     return types_.usize();
   }
 
   if (name == "clone" && e.args.empty()) {
     if (base != nullptr && base->kind == TypeKind::Struct && isClone(base)) {
+      markMethod(ResolutionKind::DerivedClone, nullptr, "clone");
       return base;
     }
     if (recv->kind == TypeKind::Ref && !recv->mut_) {
+      markMethod(ResolutionKind::DerivedClone, nullptr, "ref");
       return recv; // 共享引用克隆自身（即使目标类型不可克隆）
     }
     if (recv->kind == TypeKind::Ref && recv->mut_) {
@@ -1474,6 +1580,7 @@ const SemaType *SemanticChecker::checkMethodCall(const ast::MethodCall &e,
       return types_.unknown();
     }
     if (isClone(recv)) {
+      markMethod(ResolutionKind::DerivedClone, nullptr, "clone");
       return recv;
     }
     error(e, "clone is not available for " + describe(recv));
@@ -1660,8 +1767,8 @@ const SemaType *SemanticChecker::checkLoop(const ast::Loop &e, Scope &scope,
   // loop { return; 42 } 中的 42 虽然不可达，也不能把非 unit 尾值带进 body。
   if (bodyType != nullptr && bodyType->kind == TypeKind::Never) {
     const SemaType *tail = blockTailType(*e.body);
-    if (tail != nullptr && !isUnknown(tail) &&
-        tail->kind != TypeKind::Unit && tail->kind != TypeKind::Never) {
+    if (tail != nullptr && !isUnknown(tail) && tail->kind != TypeKind::Unit &&
+        tail->kind != TypeKind::Never) {
       error(*e.body, "loop body has an unreachable non-unit tail expression");
     }
   }
@@ -1695,8 +1802,8 @@ const SemaType *SemanticChecker::checkWhile(const ast::While &e, Scope &scope) {
   // 与 loop 相同：不可达的非 unit 尾表达式也必须拒绝。
   if (bodyType != nullptr && bodyType->kind == TypeKind::Never) {
     const SemaType *tail = blockTailType(*e.body);
-    if (tail != nullptr && !isUnknown(tail) &&
-        tail->kind != TypeKind::Unit && tail->kind != TypeKind::Never) {
+    if (tail != nullptr && !isUnknown(tail) && tail->kind != TypeKind::Unit &&
+        tail->kind != TypeKind::Never) {
       error(*e.body, "while body has an unreachable non-unit tail expression");
     }
   }
@@ -2010,7 +2117,8 @@ bool SemanticChecker::isMutablePlace(const ast::ExprNode &e, Scope &scope) {
   return placeWritable(e, scope);
 }
 
-// ---------------------------------------------------------------- S6 方法/derive
+// ---------------------------------------------------------------- S6
+// 方法/derive
 
 bool SemanticChecker::isClone(const SemaType *t) const {
   if (t == nullptr) {
@@ -2151,8 +2259,8 @@ bool SemanticChecker::placeWritable(const ast::ExprNode &e, Scope &scope) {
     return sym != nullptr && sym->mut_;
   }
   case ast::NodeKind::FieldExpr:
-    return containerWritable(
-        *static_cast<const ast::FieldExpr &>(e).receiver, scope);
+    return containerWritable(*static_cast<const ast::FieldExpr &>(e).receiver,
+                             scope);
   case ast::NodeKind::Index:
     return containerWritable(*static_cast<const ast::Index &>(e).receiver,
                              scope);

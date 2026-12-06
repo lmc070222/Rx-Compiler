@@ -1,0 +1,1288 @@
+#include "rx/ir/irgen.hpp"
+
+#include "llvm_type.hpp"
+#include "rx/ast.hpp"
+#include "rx/ir/runtime.hpp"
+#include "rx/sema/model.hpp"
+#include "rx/sema/symbols.hpp"
+#include "rx/sema/types.hpp"
+#include <algorithm>
+#include <cstddef>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace rx::ir {
+namespace {
+
+std::string normalizeIntLiteral(std::string s) {
+  for (const char *suffix : {"i32", "u32", "isize", "usize"}) {
+    const std::string suf(suffix);
+    if (s.size() > suf.size() &&
+        s.compare(s.size() - suf.size(), suf.size(), suf) == 0) {
+      s.erase(s.size() - suf.size());
+      break;
+    }
+  }
+  std::string out;
+  for (char c : s) {
+    if (c != '_') {
+      out += c;
+    }
+  }
+  return out.empty() ? "0" : out;
+}
+
+} // namespace
+
+IRGenerator::IRGenerator(const ast::Crate &crate,
+                         const sema::SemanticModel &model)
+    : crate_(crate), model_(model) {
+  collectStructs();
+  collectFunctions();
+}
+void IRGenerator::emitLine(const std::string &line) {
+  body_ += "  " + line + "\n";
+}
+std::string IRGenerator::newLabel(const char *hint) {
+  return std::string("bb.") + hint + "." + std::to_string(labelId_++);
+}
+std::string IRGenerator::newTemp() { return "%t." + std::to_string(tempId_++); }
+std::string IRGenerator::newSlot(const sema::SemaType *t,
+                                 const std::string &hint) {
+  const std::string name = "%slot." + hint + "." + std::to_string(tempId_++);
+  entryAllocas_ += "  " + name + " = alloca " + llvmMemType(t) + "\n";
+  return name;
+}
+void IRGenerator::pushScope() { scopes_.emplace_back(); }
+void IRGenerator::popScope() {
+  if (!scopes_.empty()) {
+    scopes_.pop_back();
+  }
+}
+void IRGenerator::declareLocal(const std::string &name,
+                               const std::string &slot) {
+  if (!scopes_.empty()) {
+    scopes_.back()[name] = slot;
+  }
+}
+std::string IRGenerator::lookupLocal(const std::string &name) const {
+  for (auto it = scopes_.rbegin(); it != scopes_.rend(); ++it) {
+    auto found = it->find(name);
+    if (found != it->end()) {
+      return found->second;
+    }
+  }
+  return {};
+}
+std::string IRGenerator::functionName(const ast::Function &f,
+                                      const sema::FunctionInfo &info) const {
+  if (info.owner.empty() && f.name == "main") {
+    return "@\"rx.main\"";
+  }
+  std::string base = "rx.";
+  if (!info.owner.empty()) {
+    base += "impl." + info.owner + ".";
+  } else {
+    base += "fn.";
+  }
+  return "@\"" + base + f.name + "\"";
+}
+IRGenerator::FnSig IRGenerator::makeSig(const ast::Function &f,
+                                        const sema::FunctionInfo &info) const {
+  FnSig sig;
+  sig.name = functionName(f, info);
+  sig.ret = info.returnType ? info.returnType : model_.typeOf(*f.body);
+  sig.sret = isAggregateType(sig.ret);
+  if (info.hasSelf && info.selfType != nullptr) {
+    sig.params.push_back(info.selfType);
+  }
+  for (const auto *t : info.paramTypes) {
+    sig.params.push_back(t);
+  }
+  return sig;
+}
+void IRGenerator::collectFunctions() {
+  for (const auto &item : crate_.items) {
+    if (item->kind == ast::NodeKind::Function) {
+      const auto &f = static_cast<const ast::Function &>(*item);
+      const auto &info = model_.functionInfo(f);
+      if (info == nullptr) {
+        continue;
+      }
+      sigs_.emplace(&f, makeSig(f, *info));
+      order_.push_back(&f);
+    } else if (item->kind == ast::NodeKind::ImplBlock) {
+      const auto &impl = static_cast<const ast::ImplBlock &>(*item);
+      for (const auto &member : impl.items) {
+        if (member->kind != ast::NodeKind::ImplFunction) {
+          continue;
+        }
+        const auto &f =
+            *static_cast<const ast::ImplFunction &>(*member).function;
+        const auto *info = model_.functionInfo(f);
+        if (info == nullptr) {
+          continue;
+        }
+        sigs_.emplace(&f, makeSig(f, *info));
+        order_.push_back(&f);
+      }
+    }
+  }
+}
+void IRGenerator::emitFunction(const ast::Function &f,
+                               const sema::FunctionInfo &info) {
+  curSig_ = sigs_.at(&f);
+  curName_ = curSig_.name;
+  entryAllocas_.clear();
+  body_.clear();
+  scopes_.clear();
+  loops_.clear();
+  tempId_ = 0;
+  labelId_ = 0;
+  terminated_ = false;
+  sretPtr_.clear();
+  pushScope();
+  std::string params;
+  if (curSig_.sret) {
+    params += "ptr sret(" + llvmMemType(curSig_.ret) + ") %sret";
+    sretPtr_ = "%sret";
+  }
+  for (size_t i = 0; i < curSig_.params.size(); i++) {
+    if (!params.empty()) {
+      params += ", ";
+    }
+    const auto *t = curSig_.params[i];
+    params += (isAggregateType(t) ? "ptr" : llvmValueType(t)) +
+              (" %arg." + std::to_string(i));
+  }
+  size_t argIndex = 0;
+  size_t valueIndex = 0;
+  std::vector<const ast::ValueParam *> valueParams;
+  for (const auto &p : f.params) {
+    if (p->kind == ast::NodeKind::ValueParam) {
+      valueParams.push_back(static_cast<const ast::ValueParam *>(p.get()));
+    }
+  }
+  if (info.hasSelf) {
+    const auto *st = curSig_.params[argIndex];
+    const std::string slot = newSlot(st, "self");
+    const std::string arg = "%arg." + std::to_string(argIndex);
+    if (isAggregateType(st)) {
+      copyMemory(slot, arg, st);
+    } else {
+      emitLine("store " + llvmValueType(st) + " " + arg + ", ptr " + slot);
+    }
+    declareLocal("self", slot);
+    argIndex++;
+  }
+  for (const auto *vp : valueParams) {
+    const auto *t = curSig_.params[argIndex];
+    const std::string slot = newSlot(t, vp->binding.name);
+    const std::string arg = "%arg." + std::to_string(argIndex);
+    if (isAggregateType(t)) {
+      copyMemory(slot, arg, t);
+    } else {
+      emitLine("store " + llvmValueType(t) + " " + arg + ", ptr " + slot);
+    }
+    declareLocal(vp->binding.name, slot);
+    argIndex++;
+    valueIndex++;
+  }
+  Value result = genBlock(*f.body);
+  if (!terminated_) {
+    if (curSig_.sret) {
+      copyMemory(sretPtr_, result.text, curSig_.ret);
+      emitLine("ret void");
+    } else if (curSig_.ret->kind == sema::TypeKind::Unit) {
+      emitLine("ret void");
+    } else {
+      emitLine("ret " + llvmValueType(curSig_.ret) + " " + result.text);
+    }
+  }
+  const std::string retType =
+      curSig_.sret ? "void" : llvmValueType(curSig_.ret);
+  module_ << "define " << retType << " " << curName_ << "(" << params
+          << ") {\n";
+  module_ << "entry:\n";
+  module_ << entryAllocas_;
+  module_ << body_;
+  module_ << "}\n\n";
+  popScope();
+}
+IRGenerator::Value IRGenerator::genBlock(const ast::Block &b) {
+  pushScope();
+  Value result = genBlockBody(b);
+  popScope();
+  return result;
+}
+std::string IRGenerator::generate() {
+  module_.str("");
+  module_.clear();
+  module_ << "; ModuleID = 'rx-module'\n";
+  module_ << "source_filename = \"rx-module\"\n";
+  module_ << "target triple = \"riscv32-unknown-elf\"\n\n";
+  module_ << "%rx.Vec = type { ptr, i32, i32 }\n\n";
+  module_ << typeDefs_;
+  module_ << runtimePrelude() << "\n";
+  for (const auto *f : order_) {
+    emitFunction(*f, *model_.functionInfo(*f));
+  }
+  module_ << "define i32 @main() {\n";
+  module_ << "entry:\n";
+  module_ << "  call void @\"rx.main\"()\n";
+  module_ << "  ret i32 0\n";
+  module_ << "}\n";
+  return module_.str();
+}
+IRGenerator::Value IRGenerator::genBlockBody(const ast::Block &b) {
+  Value result{model_.typeOf(b), "", false}; // unit 时 text 为空
+  for (size_t i = 0; i < b.stmts.size(); i++) {
+    if (terminated_) {
+      break;
+    }
+    const auto &stmt = *b.stmts[i];
+    if (i + 1 == b.stmts.size() && b.tail == nullptr &&
+        stmt.kind == ast::NodeKind::ExprStmt) {
+      const auto &es = static_cast<const ast::ExprStmt &>(stmt);
+      if (!es.hasSemicolon) {
+        result = genExpr(*es.expr);
+        continue;
+      }
+    }
+    genStmt(stmt);
+  }
+  if (b.tail != nullptr && !terminated_) {
+    result = genExpr(*b.tail);
+  }
+  return result;
+}
+void IRGenerator::genStmt(const ast::StmtNode &s) {
+  switch (s.kind) {
+  case ast::NodeKind::EmptyStmt:
+    return;
+  case ast::NodeKind::LetStmt: {
+    const auto &let = static_cast<const ast::LetStmt &>(s);
+    Value init = genExpr(*let.init);
+    const auto *t = init.type ? init.type : model_.typeOf(*let.init);
+    const std::string slot = newSlot(t, let.binding.name);
+    declareLocal(let.binding.name, slot);
+    storeTo({t, slot}, init);
+    return;
+  }
+  case ast::NodeKind::ExprStmt:
+    genExpr(*static_cast<const ast::ExprStmt &>(s).expr);
+    return;
+  default:
+    return;
+  }
+}
+// loadFrom 把一个可写位置（Place，含地址 addr）读成一个值（Value）
+IRGenerator::Value IRGenerator::loadFrom(const Place &p) {
+  if (isAggregateType(p.type)) {
+    return {p.type, p.addr, true};
+  }
+  if (p.type->kind == sema::TypeKind::Bool) {
+    const std::string v = newTemp();
+    emitLine(v + " = load i8, ptr " + p.addr);
+    const std::string b = newTemp();
+    emitLine(b + " = trunc i8 " + v + " to i1");
+    return {p.type, b, false};
+  }
+  const std::string v = newTemp();
+  emitLine(v + " = load " + llvmValueType(p.type) + ", ptr " + p.addr);
+  return {p.type, v, false};
+}
+void IRGenerator::storeTo(const Place &p, const Value &v) {
+  if (isAggregateType(p.type)) {
+    copyMemory(p.addr, v.text, p.type);
+    return;
+  }
+  if (p.type->kind == sema::TypeKind::Bool) {
+    const std::string z = newTemp();
+    emitLine(z + " = zext i1 " + v.text + " to i8");
+    emitLine("store i8 " + z + ", ptr " + p.addr);
+    return;
+  }
+  emitLine("store " + llvmValueType(p.type) + " " + v.text + ", ptr " + p.addr);
+}
+
+void IRGenerator::copyMemory(const std::string &dst, const std::string &src,
+                             const sema::SemaType *t) {
+  // 对标量/指针做 load+store；对聚合也先用 LLVM 聚合 load/store。
+  // M3.2 可以换成 memcpy，以改善大结构体的代码质量。
+  const std::string v = newTemp();
+  emitLine(v + " = load " + llvmMemType(t) + ", ptr " + src);
+  emitLine("store " + llvmMemType(t) + " " + v + ", ptr " + dst);
+}
+
+IRGenerator::Value IRGenerator::genIntLit(const ast::IntLit &e) {
+  std::string s = e.literal;
+  for (const char *suffix : {"i32", "u32", "isize", "usize"}) {
+    const std::string suf(suffix);
+    if (s.size() > suf.size() &&
+        s.compare(s.size() - suf.size(), suf.size(), suf) == 0) {
+      s.erase(s.size() - suf.size());
+      break;
+    }
+  }
+  s.erase(std::remove(s.begin(), s.end(), '_'), s.end());
+  int base = 10;
+  std::string digits = s;
+  if (s.size() > 2 && s[0] == '0') {
+    if (s[1] == 'x' || s[1] == 'X') {
+      base = 16;
+      digits = s.substr(2);
+    } else if (s[1] == 'o' || s[1] == 'O') {
+      base = 8;
+      digits = s.substr(2);
+    } else if (s[1] == 'b' || s[1] == 'B') {
+      base = 2;
+      digits = s.substr(2);
+    }
+  }
+  try {
+    size_t pos = 0;
+    const unsigned long long value = std::stoull(digits, &pos, base);
+    if (pos == digits.size()) {
+      return {model_.typeOf(e), std::to_string(value), false};
+    }
+  } catch (...) {
+  }
+  return {model_.typeOf(e), digits.empty() ? "0" : digits, false};
+}
+IRGenerator::Value IRGenerator::genBoolLit(const ast::BoolLit &e) {
+  return {model_.typeOf(e), e.value ? "true" : "false", false};
+}
+IRGenerator::Value IRGenerator::genPath(const ast::Path &e) {
+  if (e.path.segments.size() == 1) {
+    const std::string &name = e.path.segments[0].ident;
+    const std::string slot = lookupLocal(name);
+    if (!slot.empty()) {
+      return loadFrom({model_.typeOf(e), slot});
+    }
+  }
+  const auto *r = model_.resolutionOf(e);
+  if (r != nullptr && r->kind == sema::ResolutionKind::Const &&
+      r->symbol != nullptr) {
+    const std::string key =
+        r->symbol->decl != nullptr ? r->symbol->decl->name : "";
+    if (const auto *c = model_.constValue(key)) {
+      if (c->isBool) {
+        return {c->type, c->boolValue ? "true" : "false", false};
+      }
+      return {c->type, std::to_string(c->intValue), false};
+    }
+  }
+  return {model_.typeOf(e), "", false};
+}
+IRGenerator::Value IRGenerator::genUnary(const ast::Unary &e) {
+  if (e.op == ast::UnOp::REF || e.op == ast::UnOp::REF_MUT) {
+    Place p = genPlaceOrTemp(*e.operand);
+    const bool mut = e.op == ast::UnOp::REF_MUT;
+    return {model_.typeOf(e), p.addr, false}; // 引用就是地址
+  }
+  if (e.op == ast::UnOp::REF2 || e.op == ast::UnOp::REF2_MUT) {
+    Place inner = genPlaceOrTemp(*e.operand);
+    const std::string slot = newSlot(model_.typeOf(e), "ref2");
+    emitLine("store ptr " + inner.addr + ", ptr " + slot);
+    return {model_.typeOf(e), slot, false};
+  }
+  Value v = genExpr(*e.operand);
+  if (e.op == ast::UnOp::DEREF) {
+    if (v.type->kind != sema::TypeKind::Ref and
+        v.type->kind != sema::TypeKind::Box) {
+      return {model_.typeOf(e), "", false};
+    }
+    Place p{v.type->elem, v.text};
+    return loadFrom(p);
+  }
+  if (e.op == ast::UnOp::NEG) {
+    const std::string r = newTemp();
+    emitLine(r + " = sub i32 0, " + v.text);
+    return {model_.typeOf(e), r, false};
+  }
+  if (e.op == ast::UnOp::NOT) {
+    if (v.type->kind == sema::TypeKind::Bool) {
+      const std::string r = newTemp();
+      emitLine(r + " = xor i1 " + v.text + ", true");
+      return {model_.typeOf(e), r, false};
+    }
+    const std::string r = newTemp();
+    emitLine(r + " = xor i32 " + v.text + ", -1");
+    return {model_.typeOf(e), r, false};
+  }
+  return {model_.typeOf(e), "", false};
+}
+IRGenerator::Value IRGenerator::genBinary(const ast::Binary &e) {
+  const auto *rt = model_.typeOf(e);
+  if (e.op == ast::BinOp::ANDAND || e.op == ast::BinOp::OROR) {
+    Value l = genExpr(*e.lhs);
+    const std::string rhsLabel = newLabel("logic.rhs");
+    const std::string shortLabel = newLabel("logic.short");
+    const std::string mergeLabel = newLabel("logic.merge");
+    const std::string slot = newSlot(rt, "logic");
+    if (e.op == ast::BinOp::ANDAND) {
+      emitLine("br i1 " + l.text + ", label %" + rhsLabel + ", label %" +
+               shortLabel);
+    } else {
+      emitLine("br i1 " + l.text + ", label %" + shortLabel + ", label %" +
+               rhsLabel);
+    }
+    body_ += shortLabel + ":\n";
+    storeTo({rt, slot},
+            {rt, e.op == ast::BinOp::ANDAND ? "false" : "true", false});
+    emitLine("br label %" + mergeLabel);
+    body_ += rhsLabel + ":\n";
+    Value r = genExpr(*e.rhs);
+    storeTo({rt, slot}, r);
+    emitLine("br label %" + mergeLabel);
+    body_ += mergeLabel + ":\n";
+    return loadFrom({rt, slot});
+  }
+  Value l = genExpr(*e.lhs);
+  Value r = genExpr(*e.rhs);
+  if (e.op == ast::BinOp::EQ || e.op == ast::BinOp::NE) {
+    const auto *lt = model_.typeOf(*e.lhs);
+    const auto *rt = model_.typeOf(*e.rhs);
+    if (lt->kind == sema::TypeKind::Ref && rt->kind == sema::TypeKind::Ref) {
+      Value lv = loadFrom({lt->elem, l.text});
+      Value rv = loadFrom({rt->elem, r.text});
+      Value eq = genEqValue(lv, rv, lt->elem);
+      if (e.op == ast::BinOp::NE) {
+        const std::string out = newTemp();
+        emitLine(out + " = xor i1 " + eq.text + ", true");
+        return {model_.typeOf(e), out, false};
+      }
+      return eq;
+    }
+  }
+  auto derefShared = [&](Value v) -> Value {
+    if (v.type != nullptr && v.type->kind == sema::TypeKind::Ref) {
+      Place p{v.type->elem, v.text};
+      return loadFrom(p);
+    }
+    return v;
+  };
+
+  const bool arith = e.op == ast::BinOp::ADD || e.op == ast::BinOp::SUB ||
+                     e.op == ast::BinOp::MUL || e.op == ast::BinOp::DIV ||
+                     e.op == ast::BinOp::REM;
+  const bool bit = e.op == ast::BinOp::BITAND || e.op == ast::BinOp::BITOR ||
+                   e.op == ast::BinOp::BITXOR;
+  const bool shift = e.op == ast::BinOp::SHL || e.op == ast::BinOp::SHR;
+  if (arith || bit || shift) {
+    l = derefShared(l);
+    r = derefShared(r);
+  }
+  if (e.op == ast::BinOp::EQ || e.op == ast::BinOp::NE ||
+      e.op == ast::BinOp::LT || e.op == ast::BinOp::LE ||
+      e.op == ast::BinOp::GT || e.op == ast::BinOp::GE) {
+    std::string pred;
+    switch (e.op) {
+    case ast::BinOp::EQ:
+      pred = "eq";
+      break;
+    case ast::BinOp::NE:
+      pred = "ne";
+      break;
+    case ast::BinOp::LT:
+      pred = "slt";
+      break;
+    case ast::BinOp::LE:
+      pred = "sle";
+      break;
+    case ast::BinOp::GT:
+      pred = "sgt";
+      break;
+    default:
+      pred = "sge";
+      break;
+    }
+    if (e.op != ast::BinOp::EQ && e.op != ast::BinOp::NE &&
+        (l.type->kind == sema::TypeKind::U32 ||
+         l.type->kind == sema::TypeKind::Usize)) {
+      pred[0] = 'u';
+    }
+    const bool boolCompare =
+        l.type != nullptr && l.type->kind == sema::TypeKind::Bool;
+    if (boolCompare && e.op != ast::BinOp::EQ && e.op != ast::BinOp::NE) {
+      pred[0] = 'u';
+    }
+    const std::string out = newTemp();
+    emitLine(out + " = icmp " + pred + (boolCompare ? " i1 " : " i32 ") +
+             l.text + ", " + r.text);
+    return {rt, out, false};
+  }
+  if (shift) {
+    const std::string masked = newTemp();
+    emitLine(masked + " = and i32 " + r.text + ", 31");
+    const std::string out = newTemp();
+    const char *op = e.op == ast::BinOp::SHL ? "shl"
+                     : (l.type->kind == sema::TypeKind::I32 ||
+                        l.type->kind == sema::TypeKind::Isize)
+                         ? "ashr"
+                         : "lshr";
+    emitLine(out + " = " + op + " i32 " + l.text + ", " + masked);
+    return {rt, out, false};
+  }
+  const char *op = nullptr;
+  switch (e.op) {
+  case ast::BinOp::ADD:
+    op = "add";
+    break;
+  case ast::BinOp::SUB:
+    op = "sub";
+    break;
+  case ast::BinOp::MUL:
+    op = "mul";
+    break;
+  case ast::BinOp::DIV:
+    op = (l.type->kind == sema::TypeKind::U32 ||
+          l.type->kind == sema::TypeKind::Usize)
+             ? "udiv"
+             : "sdiv";
+    break;
+  case ast::BinOp::REM:
+    op = (l.type->kind == sema::TypeKind::U32 ||
+          l.type->kind == sema::TypeKind::Usize)
+             ? "urem"
+             : "srem";
+    break;
+  case ast::BinOp::BITAND:
+    op = "and";
+    break;
+  case ast::BinOp::BITOR:
+    op = "or";
+    break;
+  case ast::BinOp::BITXOR:
+    op = "xor";
+    break;
+  default:
+    break;
+  }
+  if (op == nullptr) {
+    return {rt, "0", false};
+  }
+  const std::string out = newTemp();
+  // bool 的 &/|/^ 是 i1 运算；整数才是 i32。
+  const std::string operandType =
+      (bit && l.type != nullptr && l.type->kind == sema::TypeKind::Bool)
+          ? "i1"
+          : "i32";
+  emitLine(out + " = " + op + " " + operandType + " " + l.text + ", " + r.text);
+  return {rt, out, false};
+}
+IRGenerator::Value IRGenerator::genAssign(const ast::Assign &e) {
+  Value rhs = genExpr(*e.rhs);
+  Place lhs = genPlace(*e.lhs);
+  if (e.op == ast::AssignOp::ASSIGN) {
+    storeTo(lhs, rhs);
+    return {model_.typeOf(e), "", false};
+  }
+  Value left = loadFrom(lhs);
+  if (rhs.type->kind == sema::TypeKind::Ref) {
+    rhs = loadFrom({rhs.type->elem, rhs.text});
+  }
+  std::string out;
+  if (lhs.type->kind == sema::TypeKind::Bool) {
+    const char *bop = nullptr;
+    switch (e.op) {
+    case ast::AssignOp::BITAND:
+      bop = "and";
+      break;
+    case ast::AssignOp::BITOR:
+      bop = "or";
+      break;
+    case ast::AssignOp::BITXOR:
+      bop = "xor";
+      break;
+    default:
+      break;
+    }
+    if (bop != nullptr) {
+      out = newTemp();
+      emitLine(out + " = " + bop + " i1 " + left.text + ", " + rhs.text);
+    }
+  } else {
+    const bool unsignedType = lhs.type->kind == sema::TypeKind::U32 ||
+                              lhs.type->kind == sema::TypeKind::Usize;
+    const char *op = nullptr;
+    switch (e.op) {
+    case ast::AssignOp::ADD:
+      op = "add";
+      break;
+    case ast::AssignOp::SUB:
+      op = "sub";
+      break;
+    case ast::AssignOp::MUL:
+      op = "mul";
+      break;
+    case ast::AssignOp::BITAND:
+      op = "and";
+      break;
+    case ast::AssignOp::BITOR:
+      op = "or";
+      break;
+    case ast::AssignOp::BITXOR:
+      op = "xor";
+      break;
+    default:
+      break;
+    }
+    if (op != nullptr) {
+      out = newTemp();
+      emitLine(out + " = " + op + " i32 " + left.text + ", " + rhs.text);
+    } else if (e.op == ast::AssignOp::SHL || e.op == ast::AssignOp::SHR) {
+      const std::string m = newTemp();
+      emitLine(m + " = and i32 " + rhs.text + ", 31");
+      out = newTemp();
+      const char *sop =
+          e.op == ast::AssignOp::SHL ? "shl" : (unsignedType ? "lshr" : "ashr");
+      emitLine(out + " = " + sop + " i32 " + left.text + ", " + m);
+    } else if (e.op == ast::AssignOp::DIV) {
+      out = newTemp();
+      emitLine(out + " = " + (unsignedType ? "udiv" : "sdiv") + " i32 " +
+               left.text + ", " + rhs.text);
+    } else if (e.op == ast::AssignOp::REM) {
+      out = newTemp();
+      emitLine(out + " = " + (unsignedType ? "urem" : "srem") + " i32 " +
+               left.text + ", " + rhs.text);
+    }
+  }
+  storeTo(lhs, {lhs.type, out, false});
+  return {model_.typeOf(e), "", false};
+}
+IRGenerator::Value IRGenerator::genCast(const ast::Cast &e) {
+  Value v = genExpr(*e.expr);
+  const auto *to = model_.typeOf(e);
+  if (to == nullptr or v.type == nullptr) {
+    return {to, v.text, false};
+  }
+  if (to->isInteger() && v.type->isInteger()) {
+    return {to, v.text, false};
+  }
+  if (v.type->kind == sema::TypeKind::Bool && to->isInteger()) {
+    const std::string out = newTemp();
+    emitLine(out + " = zext i1 " + v.text + " to i32");
+    return {to, out, false};
+  }
+  if (v.type->isInteger() && to->kind == sema::TypeKind::Bool) {
+    const std::string out = newTemp();
+    emitLine(out + " = icmp ne i32 " + v.text + ", 0");
+    return {to, out, false};
+  }
+  return {to, v.text, false};
+}
+IRGenerator::Value IRGenerator::genExpr(const ast::ExprNode &e) {
+  switch (e.kind) {
+  case ast::NodeKind::IntLit:
+    return genIntLit(static_cast<const ast::IntLit &>(e));
+  case ast::NodeKind::BoolLit:
+    return genBoolLit(static_cast<const ast::BoolLit &>(e));
+  case ast::NodeKind::Unit:
+    return {model_.typeOf(e), "", false};
+  case ast::NodeKind::Path:
+    return genPath(static_cast<const ast::Path &>(e));
+  case ast::NodeKind::Unary:
+    return genUnary(static_cast<const ast::Unary &>(e));
+  case ast::NodeKind::Binary:
+    return genBinary(static_cast<const ast::Binary &>(e));
+  case ast::NodeKind::Assign:
+    return genAssign(static_cast<const ast::Assign &>(e));
+  case ast::NodeKind::Cast:
+    return genCast(static_cast<const ast::Cast &>(e));
+  case ast::NodeKind::Call:
+    return genCall(static_cast<const ast::Call &>(e));
+  case ast::NodeKind::If:
+    return genIf(static_cast<const ast::If &>(e));
+  case ast::NodeKind::While:
+    return genWhile(static_cast<const ast::While &>(e));
+  case ast::NodeKind::Loop:
+    return genLoop(static_cast<const ast::Loop &>(e));
+  case ast::NodeKind::Break:
+    return genBreak(static_cast<const ast::Break &>(e));
+  case ast::NodeKind::Continue:
+    return genContinue(static_cast<const ast::Continue &>(e));
+  case ast::NodeKind::Return:
+    return genReturn(static_cast<const ast::Return &>(e));
+  case ast::NodeKind::Block:
+    return genBlock(static_cast<const ast::Block &>(e));
+  case ast::NodeKind::StructExpr:
+    return genStructExpr(static_cast<const ast::StructExpr &>(e));
+  case ast::NodeKind::ArrayLit:
+    return genArrayLit(static_cast<const ast::ArrayLit &>(e));
+  case ast::NodeKind::ArrayRepeat:
+    return genArrayRepeat(static_cast<const ast::ArrayRepeat &>(e));
+  case ast::NodeKind::FieldExpr: {
+    Place p = genFieldPlace(static_cast<const ast::FieldExpr &>(e));
+    return loadFrom(p);
+  }
+  case ast::NodeKind::Index: {
+    Place p = genIndexPlace(static_cast<const ast::Index &>(e));
+    return loadFrom(p);
+  }
+  case ast::NodeKind::MethodCall:
+    return genMethodCall(static_cast<const ast::MethodCall &>(e));
+  default:
+    return {model_.typeOf(e), "", false};
+  }
+}
+IRGenerator::Place IRGenerator::genPlace(const ast::ExprNode &e) {
+  switch (e.kind) {
+  case ast::NodeKind::Path: {
+    const auto &p = static_cast<const ast::Path &>(e);
+    if (p.path.segments.size() == 1) {
+      const std::string slot = lookupLocal(p.path.segments[0].ident);
+      if (!slot.empty()) {
+        return {model_.typeOf(e), slot};
+      }
+    }
+    break;
+  }
+  case ast::NodeKind::Unary: {
+    const auto &u = static_cast<const ast::Unary &>(e);
+    if (u.op == ast::UnOp::DEREF) {
+      Value ptr = genExpr(*u.operand); // 解引用得到目标的地址
+      return {model_.typeOf(e), ptr.text};
+    }
+    break;
+  }
+  case ast::NodeKind::FieldExpr:
+    return genFieldPlace(static_cast<const ast::FieldExpr &>(e));
+  case ast::NodeKind::Index:
+    return genIndexPlace(static_cast<const ast::Index &>(e));
+  default:
+    break;
+  }
+  return {model_.typeOf(e), "%invalid.place"};
+}
+bool IRGenerator::isPlaceKind(ast::NodeKind k) const {
+  return k == ast::NodeKind::Path || k == ast::NodeKind::Unary ||
+         k == ast::NodeKind::FieldExpr || k == ast::NodeKind::Index;
+}
+IRGenerator::Place IRGenerator::genPlaceOrTemp(const ast::ExprNode &e) {
+  if (isPlaceKind(e.kind)) {
+    Place p = genPlace(e);
+    if (p.addr != "%invalid.place") {
+      return p;
+    }
+  }
+  Value v = genExpr(e);
+  const std::string slot = newSlot(v.type, "tmp");
+  storeTo({v.type, slot}, v);
+  return {v.type, slot};
+}
+IRGenerator::Value IRGenerator::genIf(const ast::If &e) {
+  Value cond = genExpr(*e.cond);
+  const auto *t = model_.typeOf(e);
+  const bool needValue = t != nullptr && t->kind != sema::TypeKind::Unit;
+  const std::string thenL = newLabel("if.then");
+  const std::string elseL = newLabel("if.else");
+  const std::string endL = newLabel("if.end");
+  const std::string slot = needValue ? newSlot(t, "if") : "";
+  emitLine("br i1 " + cond.text + ", label %" + thenL + ", label %" + elseL);
+  body_ += thenL + ":\n";
+  terminated_ = false;
+  Value tv = genExpr(*e.then_);
+  if (!terminated_) {
+    if (needValue)
+      storeTo({t, slot}, tv);
+    emitLine("br label %" + endL);
+  }
+  body_ += elseL + ":\n";
+  terminated_ = false;
+  if (e.else_ != nullptr) {
+    Value ev = genExpr(*e.else_);
+    if (!terminated_) {
+      if (needValue)
+        storeTo({t, slot}, ev);
+      emitLine("br label %" + endL);
+    }
+  } else {
+    emitLine("br label %" + endL);
+  }
+  body_ += endL + ":\n";
+  terminated_ = false;
+  if (!needValue) {
+    return {t, "", false};
+  }
+  return loadFrom({t, slot});
+}
+IRGenerator::Value IRGenerator::genWhile(const ast::While &e) {
+  const std::string condL = newLabel("while.cond");
+  const std::string bodyL = newLabel("while.body");
+  const std::string endL = newLabel("while.end");
+  emitLine("br label %" + condL);
+  body_ += condL + ":\n";
+  Value cond = genExpr(*e.cond);
+  emitLine("br i1 " + cond.text + ", label %" + bodyL + ", label %" + endL);
+  body_ += bodyL + ":\n";
+  loops_.push_back({endL, condL, "", nullptr});
+  terminated_ = false;
+  genExpr(*e.body);
+  if (!terminated_)
+    emitLine("br label %" + condL);
+  loops_.pop_back();
+  body_ += endL + ":\n";
+  terminated_ = false;
+  return {model_.typeOf(e), "", false};
+}
+IRGenerator::Value IRGenerator::genLoop(const ast::Loop &e) {
+  const auto *t = model_.typeOf(e);
+  const bool needValue = t != nullptr && t->kind != sema::TypeKind::Unit;
+  const std::string bodyL = newLabel("loop.body");
+  const std::string endL = newLabel("loop.end");
+  const std::string slot = needValue ? newSlot(t, "loop") : "";
+  emitLine("br label %" + bodyL);
+  body_ += bodyL + ":\n";
+  loops_.push_back({endL, bodyL, slot, t});
+  terminated_ = false;
+  genExpr(*e.body);
+  if (!terminated_)
+    emitLine("br label %" + bodyL);
+  loops_.pop_back();
+  body_ += endL + ":\n";
+  terminated_ = false;
+  if (!needValue)
+    return {t, "", false};
+  return loadFrom({t, slot});
+}
+IRGenerator::Value IRGenerator::genBreak(const ast::Break &e) {
+  if (loops_.empty()) {
+    return {model_.typeOf(e), "", false};
+  }
+  const LoopCtx &ctx = loops_.back();
+  if (e.value != nullptr) {
+    Value v = genExpr(*e.value);
+    if (!ctx.resultSlot.empty()) {
+      storeTo({ctx.resultType, ctx.resultSlot}, v);
+    }
+  }
+  emitLine("br label %" + ctx.breakLabel);
+  terminated_ = true;
+  return {model_.typeOf(e), "", false};
+}
+IRGenerator::Value IRGenerator::genContinue(const ast::Continue &e) {
+  if (!loops_.empty()) {
+    emitLine("br label %" + loops_.back().continueLabel);
+    terminated_ = true;
+  }
+  return {model_.typeOf(e), "", false};
+}
+IRGenerator::Value IRGenerator::genReturn(const ast::Return &e) {
+  if (e.value == nullptr) {
+    emitLine("ret void");
+    terminated_ = true;
+    return {model_.typeOf(e), "", false};
+  }
+  Value v = genExpr(*e.value);
+  if (curSig_.sret) {
+    copyMemory(sretPtr_, v.text, curSig_.ret);
+    emitLine("ret void");
+  } else if (curSig_.ret->kind == sema::TypeKind::Unit) {
+    emitLine("ret void");
+  } else {
+    emitLine("ret " + llvmValueType(curSig_.ret) + " " + v.text);
+  }
+  terminated_ = true;
+  return {model_.typeOf(e), "", false};
+}
+IRGenerator::Value IRGenerator::genCall(const ast::Call &e) {
+  const auto *r = model_.resolutionOf(e);
+  if (r == nullptr) {
+    return {model_.typeOf(e), "", false};
+  }
+  if (r->kind == sema::ResolutionKind::BuiltinIo) {
+    if (r->name == "get_i32") {
+      const std::string out = newTemp();
+      emitLine(out + " = call i32 @\"rx.get_i32\"()");
+      return {model_.typeOf(e), out, false};
+    }
+    if (!e.args.empty()) {
+      Value v = genExpr(*e.args[0]);
+      const std::string fn =
+          r->name == "print_i32" ? "@\"rx.print_i32\"" : "@\"rx.println_i32\"";
+      emitLine("call void " + fn + "(i32 " + v.text + ")");
+    }
+    return {model_.typeOf(e), "", false};
+  }
+  if (r->function == nullptr) {
+    return {model_.typeOf(e), "", false};
+  }
+  auto sigIt = sigs_.find(r->function);
+  if (sigIt == sigs_.end()) {
+    return {model_.typeOf(e), "", false};
+  }
+  const FnSig &sig = sigIt->second;
+  std::vector<Value> args;
+  for (const auto &a : e.args) {
+    args.push_back(genExpr(*a));
+  }
+  std::string retSlot;
+  if (sig.sret) {
+    retSlot = newSlot(sig.ret, "call.ret");
+  }
+  std::string callArgs;
+  auto addArg = [&](const std::string &text) {
+    if (!callArgs.empty())
+      callArgs += ", ";
+    callArgs += text;
+  };
+  if (sig.sret) {
+    addArg("ptr " + retSlot);
+  }
+  for (size_t i = 0; i < args.size(); i++) {
+    const auto *pt = sig.params[i];
+    if (isAggregateType(pt)) {
+      const std::string copy = newSlot(pt, "arg.copy");
+      copyMemory(copy, args[i].text, pt);
+      addArg("ptr " + copy);
+    } else {
+      addArg(llvmValueType(pt) + " " + args[i].text);
+    }
+  }
+  if (sig.sret) {
+    emitLine("call void " + sig.name + "(" + callArgs + ")");
+    return {sig.ret, retSlot, true};
+  }
+  if (sig.ret->kind == sema::TypeKind::Unit) {
+    emitLine("call void " + sig.name + "(" + callArgs + ")");
+    return {sig.ret, "", false};
+  }
+  const std::string out = newTemp();
+  emitLine(out + " = call " + llvmValueType(sig.ret) + " " + sig.name + "(" +
+           callArgs + ")");
+  return {sig.ret, out, false};
+}
+void IRGenerator::collectStructs() {
+  for (const auto &item : crate_.items) {
+    if (item->kind != ast::NodeKind::StructDef) {
+      continue;
+    }
+    const auto &s = static_cast<const ast::StructDef &>(*item);
+    structDecls_[&s] = llvmStructName(s.name);
+  }
+}
+void IRGenerator::ensureStructType(const std::string &name,
+                                   std::set<std::string> &done,
+                                   std::set<std::string> &active) {
+  if (done.count(name) != 0) {
+    return;
+  }
+  if (active.count(name) != 0) {
+    return;
+  }
+  const sema::Symbol *sym = model_.structSymbol(name);
+  if (sym == nullptr) {
+    return;
+  }
+  active.insert(name);
+  std::function<void(const sema::SemaType *)> ensureInline =
+      [&](const sema::SemaType *t) {
+        if (t->kind == sema::TypeKind::Struct) {
+          ensureStructType(t->structName, done, active);
+        } else if (t->kind == sema::TypeKind::Array) {
+          ensureInline(t->elem);
+        }
+      };
+  for (const auto &field : sym->fields) {
+    ensureInline(field.type);
+  }
+  active.erase(name);
+
+  typeDefs_ += "%rx.struct." + name + " = type { ";
+  for (size_t i = 0; i < sym->fields.size(); i++) {
+    if (i != 0) {
+      typeDefs_ += ", ";
+    }
+    typeDefs_ += llvmMemType(sym->fields[i].type);
+  }
+  typeDefs_ += " }\n";
+  done.insert(name);
+}
+void IRGenerator::emitTypeDefs() {
+  typeDefs_.clear();
+  typeDefs_ += "%rx.Vec = type { ptr, i32, i32 }\n\n";
+  std::set<std::string> done;
+  std::set<std::string> active;
+  for (const auto &[def, name] : structDecls_) {
+    (void)name;
+    ensureStructType(def->name, done, active);
+  }
+}
+IRGenerator::Place IRGenerator::genFieldPlace(const ast::FieldExpr &e) {
+  const auto *r = model_.resolutionOf(e);
+  if (r == nullptr || r->kind != sema::ResolutionKind::Field) {
+    return {model_.typeOf(e), "%invalid.place"};
+  }
+  const sema::SemaType *recvType = model_.typeOf(*e.receiver);
+  const sema::SemaType *structType = recvType;
+  std::string structAddr;
+  if (recvType->kind == sema::TypeKind::Ref ||
+      recvType->kind == sema::TypeKind::Box) {
+    Value base = genExpr(*e.receiver);
+    structType = recvType->elem;
+    structAddr = base.text;
+  } else {
+    Place base = genPlaceOrTemp(*e.receiver);
+    structAddr = base.addr;
+  }
+  const std::string addr = newTemp();
+  emitLine(addr + " = getelementptr inbounds " + llvmMemType(structType) +
+           ", ptr " + structAddr + ", i32 0, i32 " +
+           std::to_string(r->fieldIndex));
+  return {model_.typeOf(e), addr};
+}
+IRGenerator::Place IRGenerator::genIndexPlace(const ast::Index &e) {
+  const sema::SemaType *recvType = model_.typeOf(*e.receiver);
+  Value base = genExpr(*e.receiver);
+  const sema::SemaType *arrayType = recvType;
+  if (arrayType->kind == sema::TypeKind::Ref ||
+      arrayType->kind == sema::TypeKind::Box) {
+    arrayType = arrayType->elem;
+  }
+  if (arrayType->kind == sema::TypeKind::Vec) {
+    return genVecIndexPlace(e);
+  }
+  if (arrayType->kind != sema::TypeKind::Array) {
+    return {model_.typeOf(e), "%invalid.place"};
+  }
+  Value index = genExpr(*e.index);
+  const std::string addr = newTemp();
+  emitLine(addr + " = getelementptr inbounds " + llvmMemType(arrayType) +
+           ", ptr " + base.text + ", i32 0, i32 " + index.text);
+  return {arrayType->elem, addr};
+}
+IRGenerator::Value IRGenerator::genStructExpr(const ast::StructExpr &e) {
+  const sema::SemaType *t = model_.typeOf(e);
+  if (t == nullptr) {
+    return {nullptr, "", false};
+  }
+  const sema::Symbol *sym = model_.structSymbol(t->structName);
+  if (sym == nullptr) {
+    return {t, "", false};
+  }
+  const std::string slot = newSlot(t, "struct");
+  emitLine("store" + llvmMemType(t) + " zeroinitializer, ptr " + slot);
+  for (const auto &init : e.fields) {
+    int index = -1;
+    for (int i = 0; i < static_cast<int>(sym->fields.size()); i++) {
+      if (sym->fields[i].name == init->name) {
+        index = i;
+        break;
+      }
+    }
+    if (index < 0) {
+      continue;
+    }
+    Value value = genExpr(*init->value);
+    const std::string fieldAddr = newTemp();
+    emitLine(fieldAddr + " = getelementptr inbounds " + llvmMemType(t) +
+             ", ptr " + slot + ", i32 0, i32 " + std::to_string(index));
+    storeTo({sym->fields[index].type, fieldAddr}, value);
+  }
+  return {t, slot, true};
+}
+IRGenerator::Value IRGenerator::genArrayLit(const ast::ArrayLit &e) {
+  const sema::SemaType *t = model_.typeOf(e);
+  const std::string slot = newSlot(t, "array");
+  emitLine("store " + llvmMemType(t) + " zeroinitializer, ptr " + slot);
+  for (size_t i = 0; i < e.elems.size(); i++) {
+    Value v = genExpr(*e.elems[i]);
+    const std::string addr = newTemp();
+    emitLine(addr + " = getelementptr inbounds " + llvmMemType(t) + ", ptr " +
+             slot + ", i32 0, i32 " + std::to_string(i));
+    storeTo({t->elem, addr}, v);
+  }
+  return {t, slot, true};
+}
+IRGenerator::Value IRGenerator::genArrayRepeat(const ast::ArrayRepeat &e) {
+  const sema::SemaType *t = model_.typeOf(e);
+  const std::string slot = newSlot(t, "array.repeat");
+  Value elem = genExpr(*e.elem);
+  const std::string iSlot = "%slot.repeat.i." + std::to_string(tempId_++);
+  entryAllocas_ += "  " + iSlot + " = alloca i32\n";
+  emitLine("store i32 0, ptr " + iSlot);
+  const std::string condL = newLabel("repeat.cond");
+  const std::string bodyL = newLabel("repeat.body");
+  const std::string endL = newLabel("repeat.end");
+  emitLine("br label %" + condL);
+  body_ += condL + ":\n";
+  const std::string i = newTemp();
+  emitLine(i + " = load i32, ptr " + iSlot);
+  const std::string cmp = newTemp();
+  emitLine(cmp + " = icmp slt i32 " + i + ", " + std::to_string(t->arrayLen));
+  emitLine("br i1 " + cmp + ", label %" + bodyL + ", label %" + endL);
+  body_ += bodyL + ":\n";
+  const std::string addr = newTemp();
+  emitLine(addr + " = getelementptr inbounds " + llvmMemType(t) + ", ptr " +
+           slot + ", i32 0, i32 " + i);
+  storeTo({t->elem, addr}, elem);
+  const std::string next = newTemp();
+  emitLine(next + " = add i32 " + i + ", 1");
+  emitLine("store i32 " + next + ", ptr " + iSlot);
+  emitLine("br label %" + condL);
+  body_ += endL + ":\n";
+  return {t, slot, true};
+}
+IRGenerator::Value IRGenerator::genMethodCall(const ast::MethodCall &e) {
+  const auto *r = model_.resolutionOf(e);
+  if (r == nullptr) {
+    return {model_.typeOf(e), "", false};
+  }
+  if (r->kind == sema::ResolutionKind::ArrayLen) {
+    const auto *arr = model_.typeOf(*e.receiver);
+    return {model_.typeOf(e), std::to_string(arr->arrayLen), false};
+  }
+  if (r->kind == sema::ResolutionKind::Method && r->function != nullptr) {
+    const FnSig &sig = sigs_.at(r->function);
+    Value recv = genExpr(*e.receiver);
+    const sema::SemaType *rt = model_.typeOf(*e.receiver);
+    std::vector<Value> args;
+    args.push_back(recv);
+    for (const auto &a : e.args) {
+      args.push_back(genExpr(*a));
+    }
+    return emitUserCall(sig, args);
+  }
+  return {model_.typeOf(e), "", false};
+}
+IRGenerator::Value IRGenerator::emitUserCall(const FnSig &sig,
+                                             const std::vector<Value> &args) {
+  std::string retSlot;
+  if (sig.sret) {
+    retSlot = newSlot(sig.ret, "call.ret");
+  }
+  std::string callArgs;
+  auto addArg = [&](const std::string &text) {
+    if (!callArgs.empty())
+      callArgs += ", ";
+    callArgs += text;
+  };
+  if (sig.sret) {
+    addArg("ptr " + retSlot);
+  }
+  for (size_t i = 0; i < args.size(); i++) {
+    const auto *pt = sig.params[i];
+    if (isAggregateType(pt)) {
+      const std::string copy = newSlot(pt, "arg.copy");
+      copyMemory(copy, args[i].text, pt);
+      addArg("ptr " + copy);
+    } else {
+      addArg(llvmValueType(pt) + " " + args[i].text);
+    }
+  }
+  if (sig.sret) {
+    emitLine("call void " + sig.name + "(" + callArgs + ")");
+    return {sig.ret, retSlot, true};
+  }
+  if (sig.ret->kind == sema::TypeKind::Unit) {
+    emitLine("call void " + sig.name + "(" + callArgs + ")");
+    return {sig.ret, "", false};
+  }
+  const std::string out = newTemp();
+  emitLine(out + " = call " + llvmValueType(sig.ret) + " " + sig.name + "(" +
+           callArgs + ")");
+  return {sig.ret, out, false};
+}
+IRGenerator::Value IRGenerator::genCloneValue(const Value &src,
+                                              const sema::SemaType *t) {
+  if (t == nullptr) {
+    return src;
+  }
+  if (t->kind != sema::TypeKind::Struct && t->kind != sema::TypeKind::Array) {
+    return src;
+  }
+  const std::string dst = newSlot(t, "clone");
+  if (t->kind == sema::TypeKind::Struct) {
+    const sema::Symbol *sym = model_.structSymbol(t->structName);
+    for (int i = 0; i < static_cast<int>(sym->fields.size()); i++) {
+      const auto *ft = sym->fields[i].type;
+      const std::string srcAddr = newTemp();
+      emitLine(srcAddr + " = getelementptr inbounds " + llvmMemType(t) +
+               ", ptr " + src.text + ", i32 0, i32 " + std::to_string(i));
+      Value field = loadFrom({ft, srcAddr});
+      Value cloned = genCloneValue(field, ft);
+      const std::string dstAddr = newTemp();
+      emitLine(dstAddr + " = getelementptr inbounds " + llvmMemType(t) +
+               ", ptr " + dst + ", i32 0, i32 " + std::to_string(i));
+      storeTo({ft, dstAddr}, cloned);
+    }
+    return {t, dst, true};
+  }
+  const auto *elem = t->elem;
+  for (int64_t i = 0; i < t->arrayLen; i++) {
+    const std::string srcAddr = newTemp();
+    emitLine(srcAddr + " = getelementptr inbounds " + llvmMemType(t) +
+             ", ptr " + src.text + ", i32 0, i32 " + std::to_string(i));
+    Value item = loadFrom({elem, srcAddr});
+    Value cloned = genCloneValue(item, elem);
+    const std::string dstAddr = newTemp();
+    emitLine(dstAddr + " = getelementptr inbounds " + llvmMemType(t) +
+             ", ptr " + dst + ", i32 0, i32 " + std::to_string(i));
+    storeTo({elem, dstAddr}, cloned);
+  }
+  return {t, dst, true};
+}
+IRGenerator::Value IRGenerator::genEqValue(const Value &a, const Value &b,
+                                           const sema::SemaType *t) {
+  if (t == nullptr) {
+    return {nullptr, "false", false};
+  }
+  if (t->kind == sema::TypeKind::Bool) {
+    const std::string out = newTemp();
+    emitLine(out + " = icmp eq i1 " + a.text + ", " + b.text);
+    return {model_.boolType(), out, false};
+  }
+  if (t->isInteger()) {
+    const std::string out = newTemp();
+    emitLine(out + " = icmp eq i32 " + a.text + ", " + b.text);
+    return {t, out, false};
+  }
+  if (t->kind == sema::TypeKind::Ref) {
+    Value av = loadFrom({t->elem, a.text});
+    Value bv = loadFrom({t->elem, b.text});
+    return genEqValue(av, bv, t->elem);
+  }
+  if (t->kind == sema::TypeKind::Struct) {
+        const sema::Symbol* sym = model_.structSymbol(t->structName);
+        std::string acc = "true"; // 空结构体视为相等
+        for (int i = 0; i < static_cast<int>(sym->fields.size()); i++) {
+            const auto* ft = sym->fields[i].type;
+            const std::string aAddr = newTemp();
+            emitLine(aAddr + " = getelementptr inbounds " + llvmMemType(t) +
+                     ", ptr " + a.text + ", i32 0, i32 " + std::to_string(i));
+            const std::string bAddr = newTemp();
+            emitLine(bAddr + " = getelementptr inbounds " + llvmMemType(t) +
+                     ", ptr " + b.text + ", i32 0, i32 " + std::to_string(i));
+            Value av = loadFrom({ft, aAddr});
+            Value bv = loadFrom({ft, bAddr});
+            Value eq = genEqValue(av, bv, ft);
+            const std::string next = newTemp();
+            emitLine(next + " = and i1 " + acc + ", " + eq.text);
+            acc = next;
+        }
+        return {model_.boolType(), acc, false};
+    }
+    if (t->kind == sema::TypeKind::Array) {
+        std::string acc = "true";
+        for (int64_t i = 0; i < t->arrayLen; i++) {
+            const std::string aAddr = newTemp();
+            emitLine(aAddr + " = getelementptr inbounds " + llvmMemType(t) +
+                     ", ptr " + a.text + ", i32 0, i32 " + std::to_string(i));
+            const std::string bAddr = newTemp();
+            emitLine(bAddr + " = getelementptr inbounds " + llvmMemType(t) +
+                     ", ptr " + b.text + ", i32 0, i32 " + std::to_string(i));
+            Value av = loadFrom({t->elem, aAddr});
+            Value bv = loadFrom({t->elem, bAddr});
+            Value eq = genEqValue(av, bv, t->elem);
+            const std::string next = newTemp();
+            emitLine(next + " = and i1 " + acc + ", " + eq.text);
+            acc = next;
+        }
+        return {model_.boolType(), acc, false};
+    }
+    return {model_.boolType(), "false", false};
+}
+} // namespace rx::ir
