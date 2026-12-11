@@ -8,8 +8,10 @@ BUILD = make -C compiler
 # semantic checker (name resolution, typing, ...) is the next step.
 SEMANTIC = ./compiler/rxc --stage semantic {source}
 
+# LLVM IR tests: write LLVM IR to {output}; the runner lowers it with Clang.
+IR = ./compiler/rxc --stage ir {source} -o {output}
+
 # Codegen/optimization tests: compile {source} into RV32IM assembly {output}.
-# Not implemented yet (next milestones); the stage currently exits 2.
 CODEGEN = ./compiler/rxc --stage codegen {source} -o {output}
 
 # Required alongside CODEGEN: run RV32IM assembly in REIMU.

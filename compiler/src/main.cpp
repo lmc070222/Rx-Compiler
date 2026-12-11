@@ -21,6 +21,15 @@ bool readFile(const std::string &path, std::string &out) {
   return true;
 }
 
+bool writeFile(const std::string &path, const std::string &text) {
+  std::ofstream out(path);
+  if (!out) {
+    return false;
+  }
+  out << text;
+  return static_cast<bool>(out);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -53,7 +62,7 @@ int main(int argc, char **argv) {
   }
 
   if (sourcePath.empty()) {
-    std::cerr << "usage: rxc [--stage parse|semantic|codegen] [--dump-ast] "
+    std::cerr << "usage: rxc [--stage parse|semantic|ir|codegen] [--dump-ast] "
                  "<file.rx>\n";
     return 2;
   }
@@ -89,8 +98,8 @@ int main(int argc, char **argv) {
     }
     return accepted ? 0 : 1;
   }
-  if (stage == "codegen") {
-    // codegen 自己再做一次语义检查，确保非法程序不会进入 IR 生成。
+  if (stage == "codegen" || stage == "ir") {
+    // codegen/ir 自己再做一次语义检查，确保非法程序不会进入 IR 生成。
     rx::sema::SemanticChecker checker;
     const bool accepted = checker.check(*result.crate);
     for (const auto &d : checker.diagnostics()) {
@@ -104,8 +113,15 @@ int main(int argc, char **argv) {
     rx::ir::IRGenerator gen(*result.crate, checker.model());
     const std::string ir = gen.generate();
 
-    if (emitIR) {
-      std::cout << ir;
+    if (stage == "ir" || emitIR) {
+      if (outputPath.empty()) {
+        std::cout << ir;
+        return 0;
+      }
+      if (!writeFile(outputPath, ir)) {
+        std::cerr << "rxc: cannot write IR file: " << outputPath << "\n";
+        return 2;
+      }
       return 0;
     }
     if (outputPath.empty()) {
