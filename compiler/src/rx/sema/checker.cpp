@@ -238,8 +238,12 @@ const SemaType *SemanticChecker::expectType(const SemaType *actual,
     return actual;
   if (isUnknown(actual) || isUnknown(expected))
     return actual;
-  if (canCoerce(actual, expected))
+  if (canCoerce(actual, expected)) {
+    if (actual != expected) {
+      model_.coercedTypes[&at] = actual;
+    }
     return expected;
+  }
   error(at, "type mismatch: expected " + describe(expected) + ", found " +
                 describe(actual));
   return nullptr;
@@ -671,6 +675,7 @@ const SemaType *SemanticChecker::checkStmt(const ast::StmtNode &s,
     if (isProtectedValueName(let.binding.name)) {
       error(let, "protected value name `" + let.binding.name + "`");
     }
+    model_.letTypes[&let] = expected != nullptr ? expected : initType;
     scope.defineValue(let.binding.name,
                       Symbol{SymbolKind::Local,
                              expected != nullptr ? expected : initType,

@@ -15,6 +15,8 @@ declare i32 @scanf(ptr, ...)
 declare ptr @malloc(i32)
 declare void @free(ptr)
 declare void @llvm.memcpy.p0.p0.i32(ptr, ptr, i32, i1)
+declare void @llvm.memmove.p0.p0.i32(ptr, ptr, i32, i1)
+
 
 ; void rx.print_i32(i32 v)
 define void @"rx.print_i32"(i32 %v) {

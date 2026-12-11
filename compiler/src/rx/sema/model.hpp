@@ -72,7 +72,18 @@ public:
     auto it = consts.find(key);
     return it == consts.end() ? nullptr : &it->second;
   }
+  const SemaType *letType(const ast::LetStmt &let) const {
+    auto it = letTypes.find(&let);
+    return it == letTypes.end() ? nullptr : it->second;
+  }
+  // 表达式被隐式强制（如 &Box<T> -> &U 的解引用强制）前的原始类型。
+  const SemaType *coercedTypeOf(const ast::Node &n) const {
+    auto it = coercedTypes.find(&n);
+    return it == coercedTypes.end() ? nullptr : it->second;
+  }
   std::unordered_map<const ast::ExprNode *, const SemaType *> exprTypes;
+  std::unordered_map<const ast::LetStmt *, const SemaType *> letTypes;
+  std::unordered_map<const ast::Node *, const SemaType *> coercedTypes;
   std::unordered_map<const ast::Node *, Resolution> resolutions;
   std::unordered_map<const ast::Function *, FunctionInfo> functions;
   std::unordered_map<std::string, Symbol> structs;

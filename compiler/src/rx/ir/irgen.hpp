@@ -57,6 +57,7 @@ private:
   int tempId_ = 0;
   int labelId_ = 0;
   std::string curName_;
+  std::string curOwner_;
   FnSig curSig_;
   std::string entryAllocas_;
   std::string body_;
@@ -84,6 +85,7 @@ private:
   Place genVecIndexPlace(const ast::Index &e);
   Place genPlaceOrTemp(const ast::ExprNode &e);
   Value derefShared(Value v);
+  Value coerceReference(Value v, const sema::SemaType *expected);
   Value loadFrom(const Place &p);
   void storeTo(const Place &p, const Value &v);
   void copyMemory(const std::string &dst, const std::string &src,
@@ -105,6 +107,22 @@ private:
   void genStmt(const ast::StmtNode &s);
   Value genBlock(const ast::Block &b);
   Value genBlockBody(const ast::Block &b);
+  std::string vecAddress(const Value &v);
+  const sema::SemaType *vecTypeOf(const Value &v);
+  std::string vecField(const std::string &vecAddr, int field);
+  Value vecLenValue(const std::string &vecAddr);
+  std::string vecElemAddr(const std::string &vecAddr,
+                          const sema::SemaType *elem,
+                          const std::string &index);
+  Value genBoxNew(const ast::Call &e);
+  Value genBoxClone(const Value &box, const sema::SemaType *boxType);
+  Value genVecNew(const ast::Call &e);
+  Value genVecLen(const Value &recv);
+  Value genVecIsEmpty(const Value &recv);
+  Value genVecPush(const Value &recv, const Value &value);
+  Value genVecRemove(const Value &recv, const Value &index);
+  Value genVecClone(const Value &recv);
+  Value receiverAddress(const ast::ExprNode &receiver);
 };
 
 } // namespace rx::ir
