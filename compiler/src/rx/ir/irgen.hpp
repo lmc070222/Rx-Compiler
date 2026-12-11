@@ -1,6 +1,8 @@
 #pragma once
 #include "rx/ast.hpp"
 #include "rx/sema/model.hpp"
+#include "rx/sema/types.hpp"
+#include <map>
 #include <set>
 #include <sstream>
 #include <string>
@@ -112,10 +114,8 @@ private:
   std::string vecField(const std::string &vecAddr, int field);
   Value vecLenValue(const std::string &vecAddr);
   std::string vecElemAddr(const std::string &vecAddr,
-                          const sema::SemaType *elem,
-                          const std::string &index);
+                          const sema::SemaType *elem, const std::string &index);
   Value genBoxNew(const ast::Call &e);
-  Value genBoxClone(const Value &box, const sema::SemaType *boxType);
   Value genVecNew(const ast::Call &e);
   Value genVecLen(const Value &recv);
   Value genVecIsEmpty(const Value &recv);
@@ -123,6 +123,14 @@ private:
   Value genVecRemove(const Value &recv, const Value &index);
   Value genVecClone(const Value &recv);
   Value receiverAddress(const ast::ExprNode &receiver);
+  std::string typeKey(const sema::SemaType *t) const;
+  std::string cloneName(const sema::SemaType *t) const;
+  std::string eqName(const sema::SemaType *t) const;
+  std::map<std::string, const sema::SemaType *> helperTypes_;
+  void collectHelperTypes();
+  void collectHelperType(const sema::SemaType *t);
+  void emitCloneHelper(const sema::SemaType *t);
+  void emitEqHelper(const sema::SemaType *t);
 };
 
 } // namespace rx::ir
